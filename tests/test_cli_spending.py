@@ -999,9 +999,9 @@ class TestInstallmentsCommand:
         result = spending("installments")
         assert result.exit_code == 0, result.output
         out = result.stdout
-        for text in ("Parcelas em andamento", "CURSO ONLINE", "2/10", "400,00", "2027-07", "Tênis", "1/4", "625,00"):
+        for text in ("Parcelas em andamento", "CURSO ONLINE", "2/10", "400,00", "2027-08", "Tênis", "1/4", "625,00"):
             assert text in out, text
-        assert "Geladeira" not in out  # a ultima parcela ja foi lancada
+        assert "3/3" in out  # a ultima parcela da Geladeira esta na fatura aberta: segue ate ela fechar
         assert "Cartão" not in out.split("Parcelas em andamento")[1]  # um cartao so: sem a coluna
 
     def test_nothing_running(self, conn: Conn, pluggy: FakePluggy, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -417,9 +417,12 @@ class TestInstallments:
     def test_the_running_purchases(self, conn: Conn, synced: FakePluggy) -> None:
         plans = installments(conn, today=TODAY)
         assert [(plan.description, plan.label, plan.value, plan.remaining, plan.last_month) for plan in plans] == [
-            # 8 parcelas a 50: 4 ja vieram como PENDING (3 a 6), as outras 4 pelo valor da ultima lancada.
-            ("CURSO ONLINE", "2/10", D("50"), D("400"), date(2027, 7, 1)),
+            # 8 parcelas a 50: 4 ja vieram como PENDING (3 a 6), as outras 4 pelo valor da ultima lancada. A
+            # atual (2/10) esta na fatura de dezembro, entao a 10/10 cai na de agosto.
+            ("CURSO ONLINE", "2/10", D("50"), D("400"), date(2027, 8, 1)),
             ("Tênis", "1/4", D("75"), D("225"), date(2027, 2, 1)),
+            # A ultima parcela esta na fatura aberta: segue na lista ate ela fechar.
+            ("Geladeira", "3/3", D("100"), D("0"), date(2026, 12, 1)),
         ]
         assert plans[0].purchase_date == date(2026, 10, 25)
         assert plans[1].purchase_date is None
@@ -428,7 +431,10 @@ class TestInstallments:
         before = installments(conn, today=date(2026, 11, 19))
         assert "Geladeira" in [plan.description for plan in before]
         assert next(plan for plan in before if plan.description == "Geladeira").label == "2/3"
-        after = installments(conn, today=TODAY)
+        # A 3/3 esta na fatura aberta (fecha em 03/12): ainda aparece, sem nada a faltar.
+        now = installments(conn, today=TODAY)
+        assert next(plan for plan in now if plan.description == "Geladeira").label == "3/3"
+        after = installments(conn, today=date(2026, 12, 5))
         assert "Geladeira" not in [plan.description for plan in after]
 
     def test_a_purchase_whose_first_installment_is_ahead(self) -> None:
@@ -1108,3 +1114,111 @@ class TestPluggyStatement:
         assert cards.open is not None
         assert [entry.id for entry in cards.open.lines] == [1, 2]
         assert (cards.open.total, cards.open.purchases) == (D("120"), 2)
+
+
+class TestInstallmentsByBill:
+    """The owner's call (2026-11): a purchase stays until the bill with its last installment closes, and it
+    ends in the month of that bill."""
+
+    def test_the_last_installment_on_the_open_bill_keeps_the_purchase(self) -> None:
+        lines = [
+            line(n, date(2026, 5 + n, 1), "113.98", installment=(n, 6), description=f"Fone {n}/6") for n in range(1, 7)
+        ]
+        assert installment_plans(lines, today=TODAY) == ()  # sem saber da fatura: quitada, como antes
+        plans = installment_plans(lines, today=TODAY, open_ids={6}, bill_months={6: date(2026, 12, 1)})
+        assert [(plan.label, plan.value, plan.remaining, plan.last_month) for plan in plans] == [
+            ("6/6", D("113.98"), D("0"), date(2026, 12, 1))
+        ]
+        # A fatura fechou: a ultima parcela nao esta mais na aberta.
+        assert installment_plans(lines, today=TODAY, bill_months={6: date(2026, 12, 1)}) == ()
+
+    def test_it_ends_in_the_month_of_the_last_installments_bill(self) -> None:
+        known = [line(n, date(2026, 6 + n, 17), "133.30", installment=(n, 6)) for n in range(1, 7)]
+        plans = installment_plans(known, today=TODAY, bill_months={6: date(2027, 1, 1)})
+        assert [(plan.label, plan.last_month) for plan in plans] == [("5/6", date(2027, 1, 1))]
+        # Sem a ultima linha: a fatura da atual mais as parcelas que faltam.
+        partial = known[:5]
+        plans = installment_plans(partial, today=TODAY, bill_months={5: date(2026, 12, 1)})
+        assert [(plan.label, plan.last_month) for plan in plans] == [("5/6", date(2027, 1, 1))]
+
+    def test_through_the_sync(self, conn: Conn) -> None:
+        fake = FakePluggy()
+        fake.categories = category_tree()
+        fake.add_item(item(), account(CARD, name="Cartão"))
+        fake.set_bills(CARD, bill("b-nov", date(2026, 11, 9), "10", closing=date(2026, 11, 1)))
+        fake.set_transactions(
+            CARD,
+            buy(
+                "f5",
+                date(2026, 10, 1),
+                "113.98",
+                "Fone 5/6",
+                bill_id="b-nov",
+                installment=5,
+                installments=6,
+                purchase_date=date(2026, 6, 2),
+                forecast="2026-11",
+            ),
+            buy(
+                "f6",
+                date(2026, 11, 1),
+                "113.98",
+                "Fone 6/6",
+                installment=6,
+                installments=6,
+                purchase_date=date(2026, 6, 2),
+                status="PENDING",
+                forecast="2026-12",
+            ),
+            buy(
+                "l5",
+                date(2026, 11, 1),
+                "133.30",
+                "Livro 5/6",
+                installment=5,
+                installments=6,
+                purchase_date=date(2026, 7, 17),
+                status="PENDING",
+                forecast="2026-12",
+            ),
+            buy(
+                "l6",
+                date(2026, 12, 17),
+                "133.30",
+                "Livro 6/6",
+                installment=6,
+                installments=6,
+                purchase_date=date(2026, 7, 17),
+                status="PENDING",
+                forecast="2027-01",
+            ),
+        )
+        assert run_sync(conn, fake, (ITEM,), now=NOW, full=True).failures == []
+        conn.commit()
+        plans = installments(conn, today=TODAY)
+        assert [(p.description, p.label, p.value, p.remaining, p.last_month) for p in plans] == [
+            ("Livro", "5/6", D("133.30"), D("133.30"), date(2027, 1, 1)),
+            ("Fone", "6/6", D("113.98"), D("0"), date(2026, 12, 1)),
+        ]
+        # Fechada a fatura de dezembro (o ciclo estimado fecha em 01/12), a compra quitada sai.
+        assert [p.description for p in installments(conn, today=date(2026, 12, 5))] == ["Livro"]
+
+    def test_a_purchase_that_stopped_leaves_once_its_last_bill_closed(self) -> None:
+        """A purchase whose last installments came under another name: 4/6 posted, nothing ahead, and the
+        bill its 6/6 would be on (November) closed before the open one (December)."""
+        lines = [line(n, date(2026, 4 + n, 1), "45.09", installment=(n, 6)) for n in range(1, 5)]
+        months = {4: date(2026, 9, 1)}
+        plans = installment_plans(lines, today=TODAY, bill_months=months)
+        assert [(plan.label, plan.last_month) for plan in plans] == [("4/6", date(2026, 11, 1))]
+        assert installment_plans(lines, today=TODAY, bill_months=months, open_months={1: date(2026, 12, 1)}) == ()
+        # Ainda pode chegar: a ultima cairia na fatura aberta.
+        assert installment_plans(
+            lines, today=TODAY, bill_months={4: date(2026, 10, 1)}, open_months={1: date(2026, 12, 1)}
+        )
+
+    def test_a_single_installment_is_a_purchase_paid_at_once(self) -> None:
+        """Review: a bank may mark a purchase paid at once as 1/1; it is not a purchase in installments."""
+        single = line(1, date(2026, 11, 20), "80", installment=(1, 1))
+        assert purchase_key(single) is None
+        assert installment_plans([single], today=TODAY, open_ids={1}, bill_months={1: date(2026, 12, 1)}) == ()
+        assert purchase_key(line(2, date(2026, 11, 20), "40", installment=(1, 2))) is not None

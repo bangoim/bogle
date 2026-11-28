@@ -844,8 +844,9 @@ bogle spending installments [--account X]     # purchases in installments still 
   difference explained by the bill payments posted on it (the previous balance)
   and the bill's charges (IOF, interest, fees), and whatever is left shown as
   unexplained. `installments` lists the purchases in installments still
-  running: the installment it is on, its value, what is left and when it ends;
-  one whose last installment posted leaves the list. Both take `--account`
+  running: the installment it is on, its value, what is left and the month of
+  the bill with its last installment; one leaves the list once the bill with
+  its last installment closes. Both take `--account`
   (`cartao` or a card's name).
 
 Every `bogle spending` command syncs first when the last sync is more than

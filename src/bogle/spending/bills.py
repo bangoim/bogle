@@ -65,15 +65,17 @@ The rules:
   fits it: the line's month less its number falls in that purchase's month or
   up to :data:`ADOPT_SHIFT_MONTHS` after it, for a first installment on the
   next bill and a pending copy dated a month on; else the month of its first
-  installment: the month of a line less its number), the number of installments (up to :data:`MAX_INSTALLMENTS`, with the
+  installment: the month of a line less its number), the number of installments (from 2 up to :data:`MAX_INSTALLMENTS`, with the
   number within it), and the description without its ``3/10`` suffix, compared
   as names are. The total of the purchase is not in it: Pluggy may send it on
   the posted installments and not on the pending ones. Its current installment
   is the highest number dated up to today; what is left is every installment
   after it (the known lines, and the value of the last one for those still
-  missing). One whose last installment has posted is paid off and leaves the
-  list; so does one with no installment ahead whose last month has passed
-  (paid ahead or refunded).
+  missing). It ends in the month the bill with its last installment is due.
+  One whose last installment is on a bill already closed is paid off and leaves
+  the list (while it is on the open bill, it stays, with nothing left); so does
+  one with no installment ahead whose last bill is due before the open one
+  (paid ahead, refunded, or its last installments came under another name).
 - **Out of range** values from Pluggy are left out, not shown: a bill or cycle
   date with a year outside ``MIN_YEAR`` to ``MAX_YEAR`` (1900 to 2999), an
   installment line dated outside them (it is not read as one), and a
@@ -354,7 +356,8 @@ ADOPT_SHIFT_MONTHS = 2
 def _purchase(line: CardLine) -> tuple[_Purchase, int] | None:
     """The purchase and the installment's number; ``None`` for a line not in installments, or dated out of range."""
     number, total = line.installment_number, line.total_installments
-    if number is None or total is None or not 1 <= number <= total <= MAX_INSTALLMENTS:
+    # "1/1" e compra a vista que o banco marca como parcela unica: nao e compra parcelada.
+    if number is None or total is None or not (1 <= number <= total and 2 <= total <= MAX_INSTALLMENTS):
         return None
     if not _in_range(line.local_date):
         return None  # a conta de mes com essa data estouraria a faixa de date
@@ -415,7 +418,7 @@ class InstallmentPlan:
     """The last installment posted (else the next one)."""
     remaining: Decimal
     last_month: date
-    """The month the last installment posts."""
+    """The month the bill with the last installment is due (else the month that installment posts)."""
 
     @property
     def label(self) -> str:
@@ -508,8 +511,20 @@ def installment_plans(
     today: date,
     cards: Mapping[int, str] | None = None,
     cancelled: Collection[PurchaseKey] = frozenset(),
+    open_ids: Collection[int] = (),
+    bill_months: Mapping[int, date] | None = None,
+    open_months: Mapping[int, date] | None = None,
 ) -> tuple[InstallmentPlan, ...]:
-    """The purchases in installments still running, the largest remainder first; ``cancelled`` ones are left out."""
+    """The purchases in installments still running, the largest remainder first; ``cancelled`` ones are left out.
+
+    ``open_ids`` are the lines on the open bill: a purchase whose last installment is one of them is still
+    shown. ``bill_months`` gives the month each line's bill is due (see :func:`line_bill_months`), and
+    ``open_months`` the month each card's open bill is due: a bill due before it has closed.
+    """
+
+    def bill_month(line: CardLine) -> date:
+        return (bill_months or {}).get(line.id) or month_of(line.local_date)
+
     purchases: dict[PurchaseKey, dict[int, CardLine]] = defaultdict(dict)
     ordered = sorted(lines, key=lambda line: (line.local_date, line.id))
     dates = purchase_dates(ordered)
@@ -529,19 +544,19 @@ def installment_plans(
         total = key[2]
         posted = [number for number, line in known.items() if line.local_date <= today]
         current = max(posted, default=0)
-        if current >= total:
-            continue  # quitada: a ultima parcela ja foi lancada
+        if current >= total and known[total].id not in open_ids:
+            continue  # quitada: a fatura da ultima parcela ja fechou
         ahead = {number: line for number, line in known.items() if number > current}
         reference = known[current] if current else ahead[min(ahead)]
         missing = (total - current) - len(ahead)
         remaining = sum((line.amount for line in ahead.values()), ZERO) + reference.amount * missing
         if total in known:
-            last_month = month_of(known[total].local_date)
+            last_month = bill_month(known[total])
         else:
             number = reference.installment_number or current
-            last_month = add_months(month_of(reference.local_date), total - number)
-        if not ahead and last_month < month_of(today):
-            continue  # parou de receber parcelas (antecipada ou estornada) e o fim ja passou
+            last_month = add_months(bill_month(reference), total - number)
+        if not ahead and last_month < (open_months or {}).get(key[0], month_of(today)):
+            continue  # parou de receber parcelas (antecipada, estornada ou renomeada) e a ultima fatura fechou
         latest = max(known.values(), key=lambda line: (line.local_date <= today, line.local_date, line.id))
         plans.append(
             InstallmentPlan(
@@ -578,6 +593,17 @@ class CardBills:
     def ahead(self) -> tuple[Bill, ...]:
         """The open bill and the ones after it: where installments still post."""
         return ((self.open,) if self.open is not None else ()) + self.forecast
+
+
+def line_bill_months(cards: Iterable[CardBills]) -> dict[int, date]:
+    """The month each line's bill is due: closed bills by their lines, the open one and the forecast ones by
+    what posted and what is still to post on them."""
+    return {
+        line.id: bill.month
+        for card in cards
+        for bill in (*card.closed, *card.ahead)
+        for line in (*bill.lines, *bill.upcoming)
+    }
 
 
 def _paid(bill: StoredBill) -> tuple[Decimal, date | None]:
@@ -973,5 +999,17 @@ def installments(conn: Connection, *, today: date, account: str | None = None) -
     cards = _cards(conn, account)
     ids = [card.id for card in cards]
     lines = repository.card_lines(conn, ids)
-    cancelled = cancelled_purchases(lines, repository.stored_bills(conn, ids), today=today)
-    return installment_plans(lines, today=today, cards={card.id: card.label for card in cards}, cancelled=cancelled)
+    stored = repository.stored_bills(conn, ids)
+    dates = repository.card_cycle_dates(conn, ids)
+    built = [
+        card_bills(card, lines, stored, today=today, cycle_dates=dates.get(card.id, (None, None))) for card in cards
+    ]
+    return installment_plans(
+        lines,
+        today=today,
+        cards={card.id: card.label for card in cards},
+        cancelled=cancelled_purchases(lines, stored, today=today),
+        open_ids={line.id for card in built if card.open is not None for line in card.open.lines},
+        bill_months=line_bill_months(built),
+        open_months={card.account_id: card.open.month for card in built if card.open is not None},
+    )
