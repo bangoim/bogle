@@ -1104,7 +1104,7 @@ def card_lines(conn: Connection, account_ids: Sequence[int]) -> list[CardLine]:
         """
         SELECT t.id, t.account_id, t.local_date, t.status, COALESCE(t.amount_in_account_currency, t.amount) AS amount,
                t.description, t.bill_id, t.kind, t.installment_number, t.total_installments,
-               t.installments_total_amount, t.purchase_date
+               t.installments_total_amount, t.purchase_date, t.bill_forecast_month
         FROM spending.transactions t
         JOIN spending.accounts a ON a.id = t.account_id
         WHERE a.type = 'CREDIT' AND t.account_id = ANY(%s)

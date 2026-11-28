@@ -31,18 +31,34 @@ The rules:
   of its due date, the same number of months after it), in the first month
   whose closing falls after today. Its lines: the ones with that stored bill's
   ``bill_id``, and the ones with no known bill (no ``bill_id``, or one ``/bills``
-  does not list) dated after the last closing and up to today; one with a
-  ``bill_id`` ``/bills`` does not list counts from the closing day itself (the
-  bank already posted it to the next bill). When the last
+  does not list) up to today that Pluggy forecasts for it (``billForecastDate``
+  is the month the open bill is due: the bank posts an installment on the
+  closing day itself, and Pluggy names its bill in every line). One forecast for
+  a bill of the card already closed stays out; one without that field, or
+  forecast for another month (the bank closed off the estimate), counts when
+  dated after the last closing; one with a ``bill_id`` ``/bills`` does not
+  list, from the closing day itself. When the last
   closing on record is more than :data:`STALE_DAYS` before the estimated
   previous one (``/bills`` lags), the estimate starts the cycle. A card with no
   closing date at all (no bill with one, no ``balanceCloseDate``) has no open
   bill and no projection.
 - **Projection**: each installment dated after today, of no closed bill, goes
-  to the bill whose closing is the first on or after its date (a stored one, or
-  estimated month by month as above), up to :data:`HORIZON_MONTHS` ahead. An
+  to the bill due in its forecast month (``billForecastDate``), else to the bill
+  whose closing is the first on or after its date (a stored one, or estimated
+  month by month as above), up to :data:`HORIZON_MONTHS` ahead. An
   installment already posted (the same purchase and number, dated up to
   today) is never projected again, and each one is projected once.
+- **Cancelled purchases**: Pluggy keeps sending the pending installments of a
+  purchase the bank cancelled. A purchase in installments counts as cancelled
+  when one of its pending lines of no known bill is forecast for a bill of the
+  card that closed more than :data:`STALE_DAYS` ago (Pluggy may take a few days
+  to tie the lines to a bill just closed) and no line of the same purchase and
+  number has posted (else it is a copy of a posted one): it never posted. Or
+  when a refund (``abatimento``, not an
+  installment) of exactly one posted installment's value comes up to
+  :data:`REFUND_DAYS` after it, and no other purchase's installment fits that
+  refund. Its pending lines of no known bill leave the open bill, the
+  projection and the installments; what posted stays on its closed bill.
 - **A purchase in installments** is told apart by the card, the purchase date
   (a line without one takes it from the lines of the same card, number of
   installments and description, when exactly one of their purchase dates
@@ -74,7 +90,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -111,6 +127,9 @@ INCOME_MONTHS = 3
 
 HORIZON_MONTHS = 120
 """How far ahead an installment is projected: ten years (anything further is left out)."""
+
+REFUND_DAYS = 7
+"""How many days after an installment posted a refund of its exact value cancels the purchase."""
 
 STALE_DAYS = 10
 """How far the last closing on record may fall before the estimated previous one (the closing day drifts)."""
@@ -403,16 +422,100 @@ class InstallmentPlan:
         return f"{self.current}/{self.total}"
 
 
+def _forecast(line: CardLine) -> date | None:
+    """The month of the bill Pluggy says the line goes to (``billForecastDate``); ``None`` when absent or odd."""
+    text = (line.bill_forecast_month or "").strip()
+    if not _MONTH.match(text):
+        return None
+    year, month = int(text[:4]), int(text[5:])
+    return date(year, month, 1) if MIN_YEAR <= year <= MAX_YEAR and 1 <= month <= 12 else None
+
+
+def _unbilled(line: CardLine, known: Collection[str]) -> bool:
+    """No known bill: no ``bill_id``, or one ``/bills`` does not list."""
+    return line.bill_id is None or line.bill_id not in known
+
+
+def _leftovers(
+    lines: Sequence[CardLine], bills: Iterable[StoredBill], *, today: date, dates: Mapping[_Purchase, frozenset[date]]
+) -> set[int]:
+    """The ids of the pending lines that never posted (see the module's rules on cancelled purchases).
+
+    A pending line of no known bill whose forecast bill (of its card) closed more than :data:`STALE_DAYS`
+    ago, when no line of the same purchase and number has posted (else it is a copy of a posted one).
+    """
+    stored = [bill for bill in bills if _in_range(bill.due_date) and _in_range(bill.closing_date)]
+    known = {bill.pluggy_id for bill in stored}
+    closed_on = {
+        (bill.account_id, month_of(bill.due_date)): bill.closing_date or bill.due_date
+        for bill in stored
+        if bill.closing_date is None or bill.closing_date <= today
+    }
+    posted = {found for line in lines if line.status == "POSTED" and (found := _installment_id(line, dates))}
+    found_ids: set[int] = set()
+    for line in lines:
+        if line.status != "PENDING" or not _unbilled(line, known):
+            continue
+        forecast = _forecast(line)
+        closed = closed_on.get((line.account_id, forecast)) if forecast is not None else None
+        # Fatura que acabou de fechar: a Pluggy pode ainda nao ter ligado as linhas a ela.
+        if closed is None or (today - closed).days <= STALE_DAYS:
+            continue
+        if _installment_id(line, dates) in posted:
+            continue
+        found_ids.add(line.id)
+    return found_ids
+
+
+def cancelled_purchases(
+    lines: Iterable[CardLine], bills: Iterable[StoredBill], *, today: date
+) -> frozenset[PurchaseKey]:
+    """The purchases in installments the bank cancelled while Pluggy still sends their pending installments.
+
+    See the module's rules: a leftover installment (forecast for a closed bill and never posted), or a
+    refund of exactly one posted installment's value within :data:`REFUND_DAYS` after it.
+    """
+    lines = list(lines)
+    dates = purchase_dates(lines)
+    leftovers = _leftovers(lines, bills, today=today, dates=dates)
+    cancelled: set[PurchaseKey] = set()
+    posted: dict[tuple[int, Decimal], list[tuple[date, PurchaseKey]]] = defaultdict(list)
+    for line in lines:
+        key = purchase_key(line, dates)
+        if key is None:
+            continue
+        if line.id in leftovers:
+            cancelled.add(key)
+        elif line.status == "POSTED" and line.amount > 0:
+            posted[(line.account_id, line.amount)].append((line.local_date, key))
+    for line in lines:
+        if line.kind != Kind.REFUND or line.amount >= 0 or line.installment_number is not None:
+            continue
+        # O estorno de uma parcela so cancela a compra quando nao ha outra compra que ele possa ser.
+        fits = {
+            key
+            for day, key in posted.get((line.account_id, -line.amount), ())
+            if 0 <= (line.local_date - day).days <= REFUND_DAYS
+        }
+        if len(fits) == 1:
+            cancelled |= fits
+    return frozenset(cancelled)
+
+
 def installment_plans(
-    lines: Iterable[CardLine], *, today: date, cards: Mapping[int, str] | None = None
+    lines: Iterable[CardLine],
+    *,
+    today: date,
+    cards: Mapping[int, str] | None = None,
+    cancelled: Collection[PurchaseKey] = frozenset(),
 ) -> tuple[InstallmentPlan, ...]:
-    """The purchases in installments still running, the largest remainder first."""
+    """The purchases in installments still running, the largest remainder first; ``cancelled`` ones are left out."""
     purchases: dict[PurchaseKey, dict[int, CardLine]] = defaultdict(dict)
     ordered = sorted(lines, key=lambda line: (line.local_date, line.id))
     dates = purchase_dates(ordered)
     for line in ordered:
         found = _installment_id(line, dates)
-        if found is None or line.amount <= 0:
+        if found is None or line.amount <= 0 or found[0] in cancelled:
             continue
         key, number = found
         if number > key[2]:
@@ -559,8 +662,20 @@ def card_bills(
     if last_closed is not None and last_closed >= previous.closing - timedelta(days=STALE_DAYS):
         start = last_closed
 
+    known_ids = set(by_pluggy)
+    closed_months = {(bill.account_id, month_of(bill.due_date)) for bill in shut}
+    dates = purchase_dates(lines)
+    cancelled = cancelled_purchases(lines, own, today=today)
+    leftovers = _leftovers(lines, own, today=today, dates=dates)
+
     def unbilled(line: CardLine) -> bool:
-        return line.bill_id is None or line.bill_id not in by_pluggy
+        return _unbilled(line, known_ids)
+
+    def dropped(line: CardLine) -> bool:
+        """A pending line Pluggy still sends of a purchase the bank cancelled (or that never posted)."""
+        if line.status != "PENDING" or not unbilled(line):
+            return False
+        return line.id in leftovers or purchase_key(line, dates) in cancelled
 
     def stored_ahead(line: CardLine) -> StoredBill | None:
         bill = by_pluggy.get(line.bill_id) if line.bill_id is not None else None
@@ -571,16 +686,30 @@ def card_bills(
         return line.local_date > start or (line.local_date == start and line.bill_id is not None)
 
     open_pluggy = open_bill.pluggy_id if open_bill is not None else None
-    now_lines = tuple(
-        line
-        for line in lines
-        if line.local_date <= today
-        and ((open_pluggy is not None and line.bill_id == open_pluggy) or (unbilled(line) and after_start(line)))
-    )
+    open_month = month_of(current.due)
+
+    def on_open(line: CardLine) -> bool:
+        if open_pluggy is not None and line.bill_id == open_pluggy:
+            return True
+        if not unbilled(line) or dropped(line):
+            return False
+        # A Pluggy diz em que fatura a linha cai. Previsao de fatura ja fechada fica fora; sem previsao, ou
+        # com outro mes (fechamento real fora do estimado), vale a data depois do fechamento.
+        forecast = _forecast(line)
+        if forecast == open_month:
+            return True
+        if forecast is not None and (account.id, forecast) in closed_months:
+            return False
+        return after_start(line)
+
+    now_lines = tuple(line for line in lines if line.local_date <= today and on_open(line))
 
     # As parcelas a lancar: nenhuma ja lancada (mesma compra e numero ate hoje) e cada uma uma vez so.
-    dates = purchase_dates(lines)
-    seen = {found for line in lines if line.local_date <= today and (found := _installment_id(line, dates)) is not None}
+    seen = {
+        found
+        for line in lines
+        if line.local_date <= today and not dropped(line) and (found := _installment_id(line, dates)) is not None
+    }
     horizon = add_months(month_of(today), HORIZON_MONTHS)
     cycles: list[Cycle] = [current]
     stored_cycles: dict[date, StoredBill] = {current.closing: open_bill} if open_bill is not None else {}
@@ -594,6 +723,8 @@ def card_bills(
         found = _installment_id(line, dates)
         if line.local_date <= today or found is None or found in seen or line.local_date >= horizon:
             continue
+        if dropped(line):
+            continue
         target = stored_ahead(line)
         if target is None and not unbilled(line):
             continue  # de uma fatura ja fechada
@@ -601,6 +732,15 @@ def card_bills(
         if target is not None and target.closing_date is not None:
             upcoming[target.closing_date].append(line)
             continue
+        forecast = _forecast(line)
+        if forecast is not None and forecast <= horizon:
+            while month_of(cycles[-1].due) < forecast:
+                months = _months_between(reference.closing, cycles[-1].closing) + 1
+                cycles.append(reference.following(months))
+            named = next((cycle for cycle in cycles if month_of(cycle.due) == forecast), None)
+            if named is not None:
+                upcoming[named.closing].append(line)
+                continue
         while cycles[-1].closing < line.local_date:
             months = _months_between(reference.closing, cycles[-1].closing) + 1
             cycles.append(reference.following(months))
@@ -831,5 +971,7 @@ def bill_detail(conn: Connection, ref: date | int, *, today: date, account: str 
 def installments(conn: Connection, *, today: date, account: str | None = None) -> tuple[InstallmentPlan, ...]:
     """``bogle spending installments``: the purchases in installments still running."""
     cards = _cards(conn, account)
-    lines = repository.card_lines(conn, [card.id for card in cards])
-    return installment_plans(lines, today=today, cards={card.id: card.label for card in cards})
+    ids = [card.id for card in cards]
+    lines = repository.card_lines(conn, ids)
+    cancelled = cancelled_purchases(lines, repository.stored_bills(conn, ids), today=today)
+    return installment_plans(lines, today=today, cards={card.id: card.label for card in cards}, cancelled=cancelled)

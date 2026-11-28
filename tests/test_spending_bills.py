@@ -32,6 +32,7 @@ import psycopg
 import pytest
 from psycopg.rows import DictRow
 
+import bogle.spending.bills as bills_module
 from bogle.domain.errors import ValidationError
 from bogle.spending.analysis import Coverage
 from bogle.spending.bills import (
@@ -785,3 +786,325 @@ class TestReviewFindings:
         cards = card_bills(ACCOUNT, lines, stored, today=TODAY)
         assert cards.open is not None
         assert [entry.id for entry in cards.open.lines] == [3]
+
+
+class TestPluggyStatement:
+    """What a real statement showed against Pluggy (2026-11), with made-up names.
+
+    The bill of November closed on 11-01 (due 11-09); the open one closes on
+    12-01. Pluggy sends every line of the open bill PENDING and without a
+    ``bill_id``, with ``billForecastDate`` naming the bill it goes to. It still
+    sends the pending installments of cancelled purchases.
+    """
+
+    STORED = (
+        stored_bill(1, "b-oct", date(2026, 10, 1), date(2026, 10, 8), "100"),
+        stored_bill(2, "b-nov", date(2026, 11, 1), date(2026, 11, 9), "100"),
+    )
+
+    @staticmethod
+    def pending(
+        line_id: int,
+        day: date,
+        amount: str,
+        forecast: str | None,
+        *,
+        installment: tuple[int, int] | None = None,
+        bought: date | None = None,
+        description: str = "Loja",
+        bill_id: str | None = None,
+        status: str = "PENDING",
+    ) -> CardLine:
+        return replace(
+            line(line_id, day, amount, installment=installment, description=description, bill_id=bill_id),
+            status=status,
+            bill_forecast_month=forecast,
+            purchase_date=bought,
+        )
+
+    def cancelled(self, lines: list[CardLine]) -> frozenset[Any]:
+        return bills_module.cancelled_purchases(lines, self.STORED, today=TODAY)
+
+    def test_a_lines_forecast_month_names_its_bill(self) -> None:
+        """A: installments dated on the closing day belong to the open bill when Pluggy says so."""
+        p = self.pending
+        lines = [
+            p(1, date(2026, 11, 1), "868.69", "2026-12", installment=(4, 10), bought=date(2026, 8, 23)),
+            p(2, date(2026, 11, 1), "133.30", "2026-12", installment=(5, 6), bought=date(2026, 7, 17)),
+            p(3, date(2026, 11, 8), "850", "2026-12"),
+            p(4, date(2026, 10, 20), "30", "2026-11", bill_id="b-nov", status="POSTED"),
+            p(5, date(2026, 12, 23), "868.69", "2027-01", installment=(5, 10), bought=date(2026, 8, 23)),
+            p(6, date(2026, 11, 1), "7", None),  # sem o campo: vale a data, e o dia do fechamento fica fora
+        ]
+        cards = card_bills(ACCOUNT, lines, self.STORED, today=TODAY)
+        assert cards.open is not None
+        assert [entry.id for entry in cards.open.lines] == [1, 2, 3]
+        assert (cards.open.total, cards.open.purchases) == (D("1851.99"), 3)
+        january = next(bill for bill in cards.forecast if bill.due == date(2027, 1, 9))
+        assert [entry.id for entry in january.upcoming] == [5]
+
+    def test_b_leftovers_of_a_cancelled_purchase_leave_with_the_purchase(self) -> None:
+        """B: pending installments forecast for a closed bill never posted; the purchase was cancelled."""
+        p = self.pending
+        bought = date(2026, 6, 1)
+        lines = [
+            p(
+                1,
+                date(2026, 9, 2),
+                "64.35",
+                "2026-10",
+                installment=(1, 12),
+                bought=bought,
+                description="Fone 1/12",
+                bill_id="b-oct",
+                status="POSTED",
+            ),
+            p(2, date(2026, 10, 2), "64.35", "2026-11", installment=(2, 12), bought=bought, description="Fone 2/12"),
+            p(3, date(2026, 11, 2), "64.35", "2026-12", installment=(3, 12), bought=bought, description="Fone 3/12"),
+            p(4, date(2026, 12, 2), "64.35", "2027-01", installment=(4, 12), bought=bought, description="Fone 4/12"),
+            # A mesma compra com o nome de antes, numa copia que a Pluggy guardou.
+            p(5, date(2026, 10, 1), "64.36", "2026-11", installment=(2, 12), bought=bought, description="Loja X 2/12"),
+            p(6, date(2027, 1, 1), "64.36", "2027-02", installment=(5, 12), bought=bought, description="Loja X 5/12"),
+            # Uma compra viva na mesma fatura.
+            p(7, date(2026, 11, 1), "113.98", "2026-12", installment=(6, 6), bought=date(2026, 6, 2)),
+        ]
+        cancelled = self.cancelled(lines)
+        assert len(cancelled) == 2
+        cards = card_bills(ACCOUNT, lines, self.STORED, today=TODAY)
+        assert cards.open is not None
+        assert [entry.id for entry in cards.open.lines] == [7]
+        assert [entry.id for bill in cards.ahead for entry in bill.upcoming] == []
+        assert installment_plans(lines, today=TODAY, cancelled=cancelled) == ()
+
+    def test_c_a_refund_of_an_installment_cancels_the_purchase(self) -> None:
+        """C: the bank refunded the first installment the next day; Pluggy kept the other nine."""
+        p = self.pending
+        bought = date(2026, 10, 14)
+
+        def watch(refund_day: date, refund: str) -> list[CardLine]:
+            return [
+                p(
+                    1,
+                    date(2026, 10, 15),
+                    "259.80",
+                    "2026-11",
+                    installment=(1, 10),
+                    bought=bought,
+                    bill_id="b-nov",
+                    status="POSTED",
+                    description="Relogio 1/10",
+                ),
+                p(2, refund_day, f"-{refund}", "2026-11", bill_id="b-nov", status="POSTED", description="Estorno"),
+                p(
+                    3,
+                    date(2026, 11, 14),
+                    "259.80",
+                    "2026-12",
+                    installment=(2, 10),
+                    bought=bought,
+                    description="Relogio 2/10",
+                ),
+                p(
+                    4,
+                    date(2026, 12, 14),
+                    "259.80",
+                    "2027-01",
+                    installment=(3, 10),
+                    bought=bought,
+                    description="Relogio 3/10",
+                ),
+                # Outra compra parcelada, viva, de valor diferente.
+                p(
+                    5,
+                    date(2026, 10, 16),
+                    "239.80",
+                    "2026-11",
+                    installment=(1, 10),
+                    bought=date(2026, 10, 15),
+                    bill_id="b-nov",
+                    status="POSTED",
+                    description="Outra 1/10",
+                ),
+                p(
+                    6,
+                    date(2026, 11, 1),
+                    "239.80",
+                    "2026-12",
+                    installment=(2, 10),
+                    bought=date(2026, 10, 15),
+                    description="Outra 2/10",
+                ),
+            ]
+
+        lines = watch(date(2026, 10, 16), "259.80")
+        cancelled = self.cancelled(lines)
+        assert len(cancelled) == 1
+        cards = card_bills(ACCOUNT, lines, self.STORED, today=TODAY)
+        assert cards.open is not None
+        assert [entry.id for entry in cards.open.lines] == [6]
+        assert [entry.id for bill in cards.ahead for entry in bill.upcoming] == []
+        assert [plan.label for plan in installment_plans(lines, today=TODAY, cancelled=cancelled)] == ["2/10"]
+        # Estorno de outro valor, ou mais de 7 dias depois: a compra segue.
+        assert self.cancelled(watch(date(2026, 10, 16), "259.70")) == frozenset()
+        assert self.cancelled(watch(date(2026, 10, 23), "259.80")) == frozenset()
+        assert len(self.cancelled(watch(date(2026, 10, 22), "259.80"))) == 1
+
+    def test_c_a_refund_two_purchases_could_take_cancels_neither(self) -> None:
+        p = self.pending
+        lines = [
+            p(
+                1,
+                date(2026, 10, 15),
+                "100",
+                "2026-11",
+                installment=(1, 3),
+                bought=date(2026, 10, 15),
+                bill_id="b-nov",
+                status="POSTED",
+                description="A 1/3",
+            ),
+            p(
+                2,
+                date(2026, 10, 16),
+                "100",
+                "2026-11",
+                installment=(1, 5),
+                bought=date(2026, 10, 16),
+                bill_id="b-nov",
+                status="POSTED",
+                description="B 1/5",
+            ),
+            p(3, date(2026, 10, 17), "-100", "2026-11", bill_id="b-nov", status="POSTED"),
+        ]
+        assert self.cancelled(lines) == frozenset()
+
+    def test_through_the_sync(self, conn: Conn) -> None:
+        """The forecast month comes from the sync, and ``installments`` leaves the cancelled purchases out."""
+        fake = FakePluggy()
+        fake.categories = category_tree()
+        fake.add_item(item(), account(CARD, name="Cartão"))
+        fake.set_bills(CARD, bill("b-nov", date(2026, 11, 9), "259.80", closing=date(2026, 11, 1)))
+        fake.set_transactions(
+            CARD,
+            buy(
+                "w1",
+                date(2026, 10, 15),
+                "259.80",
+                "Relogio 1/10",
+                bill_id="b-nov",
+                installment=1,
+                purchase_date=date(2026, 10, 14),
+                forecast="2026-11",
+            ),
+            tx(
+                "w-ref",
+                CARD,
+                date(2026, 10, 16),
+                "-259.80",
+                description="Estorno de compra",
+                bill_id="b-nov",
+                kind="CREDIT",
+                operation="ESTORNO",
+                forecast="2026-11",
+            ),
+            buy(
+                "w2",
+                date(2026, 11, 14),
+                "259.80",
+                "Relogio 2/10",
+                installment=2,
+                purchase_date=date(2026, 10, 14),
+                status="PENDING",
+                forecast="2026-12",
+            ),
+            buy(
+                "r4",
+                date(2026, 11, 1),
+                "868.69",
+                "Camera 4/10",
+                installment=4,
+                purchase_date=date(2026, 8, 23),
+                status="PENDING",
+                forecast="2026-12",
+            ),
+            buy(
+                "r5",
+                date(2026, 12, 23),
+                "868.69",
+                "Camera 5/10",
+                installment=5,
+                purchase_date=date(2026, 8, 23),
+                status="PENDING",
+                forecast="2027-01",
+            ),
+        )
+        report = run_sync(conn, fake, (ITEM,), now=NOW, full=True)
+        assert report.failures == []
+        conn.commit()
+        overview = bills_overview(conn, today=TODAY)
+        opened = overview.cards[0].open
+        assert opened is not None
+        assert (opened.total, opened.purchases) == (D("868.69"), 1)
+        assert [(plan.description, plan.label) for plan in installments(conn, today=TODAY)] == [("Camera", "4/10")]
+
+    def test_b_a_closed_bill_of_another_card_does_not_make_leftovers(self) -> None:
+        """B is per card: another card's closed November bill says nothing about this card's November."""
+        other = replace(stored_bill(9, "b-other", date(2026, 11, 1), date(2026, 11, 9), "10"), account_id=2)
+        lines = [
+            self.pending(1, date(2026, 10, 2), "50", "2026-11", installment=(2, 3), bought=date(2026, 9, 2)),
+            self.pending(2, date(2026, 11, 2), "50", "2026-12", installment=(3, 3), bought=date(2026, 9, 2)),
+        ]
+        assert bills_module.cancelled_purchases(lines, [other], today=TODAY) == frozenset()
+        assert len(bills_module.cancelled_purchases(lines, [replace(other, account_id=1)], today=TODAY)) == 1
+
+    def test_b_a_pending_copy_of_a_posted_installment_is_not_a_leftover(self) -> None:
+        """Review: the 2/10 posted on November's bill, and Pluggy keeps a PENDING copy of it forecast for November."""
+        p = self.pending
+        bought = date(2026, 9, 10)
+        lines = [
+            p(
+                1,
+                date(2026, 10, 10),
+                "100",
+                "2026-11",
+                installment=(2, 10),
+                bought=bought,
+                bill_id="b-nov",
+                status="POSTED",
+            ),
+            p(2, date(2026, 10, 10), "100", "2026-11", installment=(2, 10), bought=bought),  # a copia
+            p(3, date(2026, 11, 10), "100", "2026-12", installment=(3, 10), bought=bought),
+            p(4, date(2026, 12, 10), "100", "2027-01", installment=(4, 10), bought=bought),
+        ]
+        assert self.cancelled(lines) == frozenset()
+        cards = card_bills(ACCOUNT, lines, self.STORED, today=TODAY)
+        assert cards.open is not None
+        assert [entry.id for entry in cards.open.lines] == [3]
+        assert [plan.label for plan in installment_plans(lines, today=TODAY)] == ["3/10"]
+
+    def test_b_a_bill_that_just_closed_does_not_make_leftovers_yet(self) -> None:
+        """Review: /bills already lists December as closed, and its 3/10 is still PENDING without a bill_id."""
+        stored = (*self.STORED, stored_bill(3, "b-dec", date(2026, 12, 1), date(2026, 12, 9), "100"))
+        bought = date(2026, 9, 10)
+        lines = [
+            self.pending(1, date(2026, 11, 10), "100", "2026-12", installment=(3, 10), bought=bought),
+            self.pending(2, date(2026, 12, 10), "100", "2027-01", installment=(4, 10), bought=bought),
+        ]
+        assert bills_module.cancelled_purchases(lines, stored, today=date(2026, 12, 2)) == frozenset()
+        assert bills_module.cancelled_purchases(lines, stored, today=date(2026, 12, 11)) == frozenset()
+        # Fechada ha mais de STALE_DAYS e a parcela nunca foi lancada: sobra.
+        assert len(bills_module.cancelled_purchases(lines, stored, today=date(2026, 12, 12))) == 1
+
+    def test_a_a_forecast_neither_open_nor_closed_falls_back_to_the_date(self) -> None:
+        """Review: the bank closed a day off the estimate, or put the line a bill later; it must not vanish."""
+        p = self.pending
+        lines = [
+            p(1, date(2026, 11, 20), "50", "2027-01", status="POSTED"),
+            p(2, date(2026, 11, 21), "70", "2026-12"),
+            p(3, date(2026, 11, 22), "9", "2026-11", status="POSTED"),  # de uma fatura ja fechada: fica fora
+            p(4, date(2026, 11, 1), "5", "2027-01", status="POSTED"),  # sem previsao valida da aberta: vale a data
+        ]
+        cards = card_bills(ACCOUNT, lines, self.STORED, today=TODAY)
+        assert cards.open is not None
+        assert [entry.id for entry in cards.open.lines] == [1, 2]
+        assert (cards.open.total, cards.open.purchases) == (D("120"), 2)

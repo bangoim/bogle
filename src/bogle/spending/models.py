@@ -332,6 +332,8 @@ class CardLine:
     installments_total_amount: Decimal | None = None
     """The whole purchase, when Pluggy sends it (``creditCardMetadata.totalAmount``)."""
     purchase_date: date | None = None
+    bill_forecast_month: str | None = None
+    """The month of the bill Pluggy says the line goes to (``billForecastDate``, ``2026-12``)."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -124,6 +124,7 @@ def tx(
     installments: int = 10,
     purchase_date: date | None = None,
     purchase_total: str | None = None,
+    forecast: str | None = None,
 ) -> PluggyTransaction:
     """A line on ``day``; ``at`` is the UTC time, milliseconds included.
 
@@ -131,7 +132,8 @@ def tx(
     ``in_account_currency`` (``amountInAccountCurrency``). ``business_name`` is
     the merchant's ``businessName``. An ``installment`` is the number of one of
     ``installments``; ``purchase_date`` and ``purchase_total`` are the card's
-    ``purchaseDate`` and ``totalAmount`` (the whole purchase).
+    ``purchaseDate`` and ``totalAmount`` (the whole purchase). ``forecast`` is
+    the card's ``billForecastDate``: the month of the bill the line goes to.
 
     The real formats: the bank account sends instants (``14:32:07.512``); the
     card sends ``03:00:00.000`` (midnight in Sao Paulo), ``00:00:00.001`` and
@@ -148,6 +150,8 @@ def tx(
         card["totalAmount"] = float(Decimal(purchase_total))
     if post_date is not None:
         card["billPostDate"] = post_date.isoformat()
+    if forecast is not None:
+        card["billForecastDate"] = forecast
     merchant: dict[str, Any] | None = None
     if merchant_cnpj or business_name:
         merchant = {"name": "Loja", "cnpj": merchant_cnpj, "businessName": business_name}
