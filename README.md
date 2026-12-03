@@ -6,7 +6,7 @@ FIIs, BDRs, ETFs, Tesouro Direto and private fixed income.
 
 ## Features
 
-- **Two frontends** — `bogle` with no arguments opens an interactive full-screen interface covering every command (guided forms, tables and charts); `bogle <command>` runs the same operations non-interactively. See [Interactive mode](#interactive-mode).
+- **Two frontends** — `bogle` with no arguments opens an interactive full-screen interface that starts on a screen with two modes, Investimentos (the portfolio: guided forms, tables and charts, covering every portfolio command) and Gastos (the month's spending and budget); `bogle <command>` runs the same operations non-interactively. See [Interactive mode](#interactive-mode).
 - **Portfolio registry** — assets with target weights; the total can never exceed 100%.
 - **Transaction ledger** — buys, sells and income (dividends, JCP, FII distributions, interest), with fees and tax withheld.
 - **B3 import** — `bogle import` reads the purchases and sales of the B3's Negociação statement (the `.xlsx` as downloaded), previews them and writes them all or nothing, skipping what the ledger already has. See [Importing B3 statements](#importing-b3-statements).
@@ -139,15 +139,37 @@ bogle position    # direct command, unchanged
 bogle --help      # still the help
 ```
 
-The interface covers **every command** — registering operations without
-memorizing flags (guided forms with validation as you type), the position,
-reports with charts, assets, contributions, withdrawals, the annual rebalance, the
-rebalance cycle, the settings and the backup. Use the direct commands for one-shot answers and for scripting
+The interface opens on a start screen with two modes. **Investimentos** covers
+**every portfolio command** — registering operations without memorizing flags
+(guided forms with validation as you type), the position, reports with charts,
+assets, contributions, withdrawals, the annual rebalance, the rebalance cycle,
+the settings and the backup. **Gastos** shows the month's spending and budget
+([below](#gastos-mode)); the other `bogle spending` commands are CLI-only for
+now. Use the direct commands for one-shot answers and for scripting
 (`--json`, which is CLI-only). `bogle restore` is CLI-only too: the interface
 runs on the database a restore replaces.
 
 Piping or redirecting (`bogle | cat`) prints the help instead of opening the
 interface, since a full-screen interface needs a real terminal.
+
+`bogle` always opens on the start screen: `1` enters Investimentos, `2` enters
+Gastos, `q` quits. There is no way back to it once a mode is chosen; **`m`**
+switches between the two modes (`f2` does the same inside a form, where a letter
+belongs to the field you are typing in), and each mode comes back to the screen
+it was left on. With a dialog open, `m` does nothing.
+
+```text
+ █▀▀▄ ▄▀▀▄ ▄▀▀▀ █    █▀▀▀
+ █▀▀▄ █  █ █ ▀█ █    █▀▀
+ █▄▄▀ ▀▄▄▀ ▀▄▄▀ █▄▄▄ █▄▄▄
+ ╭─ Modo ─────────────────────────────────────────────────────────────────────╮
+ │ 1  Investimentos  carteira, aportes e relatórios                            │
+ │ 2  Gastos         resumo do mês e orçamento                                 │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+ q Sair  h Valores  f1 Ajuda
+```
+
+The home screen of Investimentos:
 
 ```text
  █▀▀▄ ▄▀▀▄ ▄▀▀▀ █    █▀▀▀
@@ -172,7 +194,7 @@ interface, since a full-screen interface needs a real terminal.
  │ 8  Saque        o que vender na aposentadoria                               │
  │ 9  Rebalancear  venda anual na aposentadoria                                │
  ╰─────────────────────────────────────────────────────────────────────────────╯
- q Sair  r Atualizar  s Status  c Config  h Valores  f1 Ajuda
+ q Sair  r Atualizar  s Status  c Config  m Gastos  h Valores  f1 Ajuda
 ```
 
 On a wide terminal (108 columns or more) the menu splits into two columns (five
@@ -189,7 +211,8 @@ or with brapi down, the summary is the **previous close (D-1)**; in the last cas
 a note says which tickers had no quote. Returns are TWR (time-weighted), which
 removes the effect of contributions and withdrawals and credits income. If the rebalance evaluation cycle is overdue, or the
 [annual rebalance](#annual-rebalance-in-retirement) of the year is pending, the
-reminder arrives as a notification here instead of a line on stderr.
+reminder arrives as a notification when Investimentos opens, instead of a line
+on stderr.
 
 | Screen | What it covers | Equivalent commands |
 |--------|----------------|---------------------|
@@ -210,7 +233,8 @@ you consult now and then, and the menu is what decides how tall the home screen
 is.
 
 Navigation: arrows or the item's number, `Enter` to open, `Esc` to go back, `q`
-to quit from the home screen, `Ctrl+S` to save a form. The footer always shows
+to quit from the home screen of either mode, `m` (or `f2`) to switch modes,
+`Ctrl+S` to save a form. The footer always shows
 the keys available on the current screen, and `f1` (or `?`) lists them in full —
 including the ones the footer has no room for. `h` hides the amounts and
 `Ctrl+P` opens the command palette (themes included); inside a form, where a
@@ -230,6 +254,34 @@ the same interactive HTML `--output` writes. One deliberate difference: the
 history chart is **taken off the screen** while amounts are hidden (and the
 export is refused), because a curve is an amount drawn instead of written —
 masking the table and leaving the axis labelled in thousands would hide nothing.
+
+### Gastos mode
+
+The base screen of Gastos is one panel about a month, read top to bottom:
+
+1. the headline number: with limits on some groups, what still **fits in the
+   budget** (the limits minus what those groups spent; once over it, how much it
+   **passed** the budget by; for a closed month, the budget's balance); with no
+   limit at all, the month's **leftover** (income
+   minus spending);
+2. the month in one line: what came in, the fixed and the variable spending
+   (and the leftover, when it is not already the headline);
+3. the budget table (limit, spent, share used, balance, projection) and its
+   numbered warnings;
+4. the open bill of each card, only in the running month (a card with no known
+   closing date is left out);
+5. the spending by group against the average of the months before.
+
+The panel title says the month and the freshness of the data (`dados até
+20/11 08:00`, the last sync that stored an account). `[` and `]` change the
+month, from the first one with data to the running one; a closed month counts
+whole, against the **current** limit (a limit has no history), and has no
+projection. Opening the mode runs the automatic sync of Meu Pluggy, at most once
+every 24 h and once per session, and a failure is a notification, never an
+error; `r` only rereads the database. Without accounts, the panel says the same
+thing as the commands (`Nenhuma conta de gastos ainda...`). The panel is a
+reading of the commands `bogle spending summary`, `bills` and `budget`, which
+keep doing everything else.
 
 ### Adding assets
 
@@ -884,6 +936,9 @@ bogle spending budget remove <grupo>          # take a group out of the budget
   it this month, so a limit set again is reported anew. Removing a group
   removes its limit.
 
+The `Gastos` mode of the [interactive mode](#gastos-mode) shows the month's
+summary, budget and open bills from the same data.
+
 Every `bogle spending` command syncs first when the last sync is more than
 24 h old (Pluggy itself refreshes once a day). If that fails — no credentials,
 no network, a connection in error — the command goes on with what is stored,
@@ -1047,8 +1102,8 @@ no grouping, so scripts keep parsing it with `Decimal(...)`.
 
 ### Hiding the amounts
 
-In the interactive interface, `h` masks every amount and `h` again brings it
-back. The choice is remembered: the next session opens masked, without you
+In the interactive interface, `h` masks every amount (in both modes) and `h`
+again brings it back. The choice is remembered: the next session opens masked, without you
 having to press anything. `bogle config` reaches the same preference from
 outside:
 
