@@ -768,6 +768,18 @@ says nothing about it.
 4. Conexão Nubank sem atualizar desde 2027-11-02 06:10
 ```
 
+Then the budget (`bogle spending budget`): a group that reached 80% of its
+limit this month, or went over it, is a line once per band, group and month.
+The band counts as reported only once the line went out — with `--notify`,
+once the notification did — so a failed notification is repeated on the next
+run. A group that goes straight over its limit gets only that line. The pace
+is not reported here.
+
+```
+5. Orçamento de Alimentação em 85,71%: 240,00 de 280,00
+6. Orçamento de Lazer estourado: 612,00 de 500,00
+```
+
 ### Spending (Meu Pluggy)
 
 `bogle spending` keeps the accounts, card transactions, bills and categories of
@@ -793,6 +805,9 @@ bogle spending summary [--month AAAA-MM]      # the month by group and category,
 bogle spending trend [--months 12] [--group X] [--no-chart]   # monthly spending, table and chart
 bogle spending bills [AAAA-MM | id] [--account X]   # card bills, the open one, installments ahead; or one bill
 bogle spending installments [--account X]     # purchases in installments still running
+bogle spending budget                         # this month per group with a limit: limit, spent, % used, left, projection
+bogle spending budget set <grupo> [valor]     # a group's monthly limit; without a value, offers the median of past months
+bogle spending budget remove <grupo>          # take a group out of the budget
 ```
 
 - **Categories and groups:** Pluggy's 130 categories go into groups, each
@@ -848,6 +863,26 @@ bogle spending installments [--account X]     # purchases in installments still 
   the bill with its last installment; one leaves the list once the bill with
   its last installment closes. Both take `--account`
   (`cartao` or a card's name).
+
+- **Budget:** a group can have one monthly limit; a group without one is out
+  of the budget and never warns. The limit is a single current value: changing
+  it counts for the running month as it stands. `budget` shows, for the running
+  month up to today, each group's limit, what it spent (the same lines as
+  `summary`: exclusions and refunds count), the share used, what is left and,
+  for `variavel` groups only, the projection to the month's end at the pace so
+  far (fixed groups fall on set days); the total adds the groups with a limit.
+  A group from 80% of its limit is near it, above 100% it is over it, and a
+  variable group whose projection passes the limit is off pace: `budget` and
+  `summary` (of the running month, every account) warn about all three.
+  `budget set <grupo>` without a value offers the median of the group's monthly
+  spending over the last whole months, up to 6, as long as every account that
+  spent in the group is compared (from the month after its first transaction):
+  the first month one of them is not ends the sample. Enter takes it. With
+  fewer than 3 months, or a median of zero or less, it refuses and asks for the
+  value on the command line (`budget set <grupo> <valor>`). `budget remove`
+  takes the group out of the budget and forgets the bands already reported for
+  it this month, so a limit set again is reported anew. Removing a group
+  removes its limit.
 
 Every `bogle spending` command syncs first when the last sync is more than
 24 h old (Pluggy itself refreshes once a day). If that fails — no credentials,
