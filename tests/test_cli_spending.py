@@ -1,6 +1,6 @@
 """Tests for ``bogle spending`` (issue #114): sync, status and the automatic sync before them;
 ``mark`` (#115); ``categorize``, ``groups`` and ``rules`` (#116); ``summary`` and ``trend`` (#117);
-``bills`` and ``installments`` (#118).
+``bills`` and ``installments`` (#118); ``budget`` and the budget's warnings in ``summary`` (#119).
 
 Pluggy is always the fake of :mod:`tests.pluggy_fakes`, injected by swapping the
 entry points the CLI module calls; the end-to-end runs go through the real
@@ -30,7 +30,9 @@ from bogle.cli import spending as spending_cli
 from bogle.data.pluggy import parse_category
 from bogle.domain.errors import NetworkError, ValidationError
 from bogle.settings import SPENDING_LAST_SYNC_AT, set_value
+from bogle.spending import repository as spending_repository
 from bogle.spending.analysis import CategorySpending, GroupSpending, MonthSummary, YearBefore
+from bogle.spending.budget import Suggestion
 from bogle.spending.models import AutoSync, CategoryGroup, TransactionKind
 from bogle.spending.sync import sync_if_due, sync_now
 from tests.pluggy_fakes import ENV, ITEM, FakePluggy, account, bill, category_tree, item, no_client, tx
@@ -1009,3 +1011,181 @@ class TestInstallmentsCommand:
         result = spending("installments")
         assert result.exit_code == 0, result.output
         assert result.stdout == "Nenhuma compra parcelada em andamento.\n"
+
+
+# ---- orcamento (#119), sobre os dados de `months`: Alimentacao 240 em novembro ate o dia 20,
+# Moradia (fixo) 1500; a mediana de Alimentacao em setembro, outubro e novembro (hoje em dezembro) e 240.
+
+
+def stored_limits(conn: Conn) -> dict[str, Decimal]:
+    return {group.name: limit for group, limit in spending_repository.budget_limits(conn)}
+
+
+# Setembro, outubro e novembro comparados (agosto e o mes de entrada do cartao): 200, 300 e 240.
+DECEMBER = date(2026, 12, 20)
+
+
+class TestBudgetCommand:
+    def test_nothing_with_a_limit(self, conn: Conn, months: FakePluggy) -> None:
+        result = spending("budget")
+        assert result.exit_code == 0, result.output
+        assert result.stdout == f"{spending_cli.NO_BUDGET}\n"
+
+    def test_set_list_and_remove(self, conn: Conn, months: FakePluggy) -> None:
+        result = spending("budget", "set", "alimentacao", "250")
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "Limite de Alimentação: 250,00 por mês.\n"
+        assert spending("budget", "set", "Moradia", "1000").exit_code == 0
+        result = spending("budget")
+        assert result.exit_code == 0, result.output
+        out = result.stdout
+        for text in ("Orçamento de 2026-11 até o dia 20", "% usado", "Saldo", "Projeção", "Moradia (fixo)"):
+            assert text in out, text
+        rows = {
+            line.split("│")[1].strip(): [cell.strip() for cell in line.split("│")[2:-1]]
+            for line in out.splitlines()
+            if line.count("│") > 2
+        }
+        # 240 em 20 dias de um mes de 30: 360 no fim do mes; o fixo fica sem projecao.
+        assert rows["Alimentação"] == ["250,00", "240,00", "96,00%", "10,00", "360,00"]
+        assert rows["Moradia (fixo)"] == ["1.000,00", "1.500,00", "150,00%", "-500,00", ""]
+        assert rows["Total"] == ["1.250,00", "1.740,00", "139,20%", "-490,00", ""]
+        assert out.endswith(
+            "Atenção:\n"
+            "1. Alimentação: passou de 80% do limite; a projeção passa do limite\n"
+            "2. Moradia: limite estourado\n"
+        )
+        result = spending("budget", "remove", "Moradia")
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "Limite de Moradia removido.\n"
+        assert stored_limits(conn) == {"Alimentação": Decimal("250.00")}
+
+    def test_a_new_value_replaces_the_old_one(self, conn: Conn, months: FakePluggy) -> None:
+        spending("budget", "set", "Alimentação", "250")
+        spending("budget", "set", "Alimentação", "1000,5")
+        assert stored_limits(conn) == {"Alimentação": Decimal("1000.50")}
+        assert "Atenção" not in spending("budget").stdout
+
+    def test_a_bad_value_is_refused_before_the_sync(self, conn: Conn, months: FakePluggy) -> None:
+        for value in ("0", "-5", "1.000,00", "abc"):
+            result = spending("budget", "set", "Alimentação", "--", value)
+            assert isinstance(result.exception, ValidationError), value
+        assert months.calls == []
+
+    def test_removing_a_group_without_a_limit(self, conn: Conn, months: FakePluggy) -> None:
+        result = spending("budget", "remove", "Lazer")
+        assert isinstance(result.exception, ValidationError)
+        assert str(result.exception) == "O grupo 'Lazer' não tem limite."
+
+    def test_without_a_value_enter_takes_the_median(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(spending_cli, "_today", lambda: DECEMBER)
+        result = spending("budget", "set", "Alimentação", input="\n")
+        assert result.exit_code == 0, result.output
+        assert "Limite de Alimentação (Enter aceita 240,00, a mediana de 3 meses): " in result.stdout
+        assert result.stdout.endswith("Limite de Alimentação: 240,00 por mês.\n")
+        assert stored_limits(conn) == {"Alimentação": Decimal("240.00")}
+
+    def test_without_a_value_another_one_can_be_typed(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(spending_cli, "_today", lambda: DECEMBER)
+        result = spending("budget", "set", "Alimentação", input="1234,56\n")
+        assert result.exit_code == 0, result.output
+        assert stored_limits(conn) == {"Alimentação": Decimal("1234.56")}
+        result = spending("budget", "set", "Alimentação", input="abc\n")
+        assert isinstance(result.exception, ValidationError)
+        assert stored_limits(conn) == {"Alimentação": Decimal("1234.56")}
+
+    @pytest.mark.parametrize("typed", ["0", "-5", "abc", "1.234,56", "1e26", "-1e26"])
+    def test_a_typed_value_follows_the_argument_rule(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch, typed: str
+    ) -> None:
+        monkeypatch.setattr(spending_cli, "_today", lambda: DECEMBER)
+        typed_result = spending("budget", "set", "Alimentação", input=f"{typed}\n")
+        argument_result = spending("budget", "set", "Alimentação", "--", typed)
+        assert isinstance(typed_result.exception, ValidationError), typed
+        assert str(typed_result.exception) == str(argument_result.exception), typed
+        assert stored_limits(conn) == {}
+
+    def test_a_typed_thousands_dot_reads_as_the_argument_does(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # `1.600` e um decimal so (1,6), no prompt como no argumento: nunca 1600, nunca outro valor.
+        monkeypatch.setattr(spending_cli, "_today", lambda: DECEMBER)
+        assert spending("budget", "set", "Alimentação", input="1.600\n").exit_code == 0
+        typed = stored_limits(conn)
+        assert spending("budget", "set", "Alimentação", "1.600").exit_code == 0
+        assert typed == stored_limits(conn) == {"Alimentação": Decimal("1.60")}
+
+    def test_the_suggestion_in_the_prompt_can_be_typed_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked: list[str] = []
+
+        def prompt(question: str, **_: Any) -> str:
+            asked.append(question)
+            return ""
+
+        monkeypatch.setattr(spending_cli.typer, "prompt", prompt)
+        group = CategoryGroup(1, "Alimentação", "variavel")
+        for separator, shown in ((".", "1234.56"), (",", "1234,56")):
+            fmt.configure(separator)
+            assert spending_cli._ask_limit(group, Suggestion(Decimal("1234.56"), 3)) == Decimal("1234.56")
+            assert f"Enter aceita {shown}," in asked[-1]
+            assert fmt.to_canonical(shown) == "1234.56"
+
+    def test_without_a_value_eof_saves_nothing(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(spending_cli, "_today", lambda: DECEMBER)
+        result = spending("budget", "set", "Alimentação", input="")
+        assert result.exit_code == 1
+        assert "nada foi alterado." in result.stderr
+        assert stored_limits(conn) == {}
+
+    def test_without_a_value_and_fewer_than_three_months(
+        self, conn: Conn, months: FakePluggy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            spending_cli, "_today", lambda: date(2026, 10, 20)
+        )  # so setembro (agosto e o mes de entrada do cartao)
+        result = spending("budget", "set", "Alimentação", input="\n")
+        assert isinstance(result.exception, ValidationError)
+        assert str(result.exception) == (
+            "Sem 3 meses completos de dados para sugerir um limite para Alimentação. "
+            "Informe o valor: bogle spending budget set 'Alimentação' <valor>."
+        )
+        assert stored_limits(conn) == {}
+
+
+class TestBudgetInSummary:
+    def test_the_running_month_warns(self, conn: Conn, months: FakePluggy) -> None:
+        spending("budget", "set", "Alimentação", "250")
+        spending("budget", "set", "Moradia", "1000")
+        spending("budget", "set", "Lazer", "500")
+        result = spending("summary")
+        assert result.exit_code == 0, result.output
+        # O Rich quebra as linhas longas na largura do terminal.
+        assert " ".join(result.stdout.split()).endswith(
+            "Atenção: "
+            "1. Orçamento de Alimentação em 96,00%: 240,00 de 250,00; no ritmo atual, o mês fecha em 360,00 "
+            "2. Orçamento de Moradia estourado: 1.500,00 de 1.000,00"
+        )
+
+    def test_only_the_pace(self, conn: Conn, months: FakePluggy) -> None:
+        spending("budget", "set", "Alimentação", "350")
+        out = " ".join(spending("summary").stdout.split())
+        assert out.endswith(
+            "Atenção: 1. Orçamento de Alimentação: no ritmo atual, o mês fecha em 360,00, acima de 350,00"
+        )
+
+    def test_not_in_a_past_month_nor_in_an_account(self, conn: Conn, months: FakePluggy) -> None:
+        spending("budget", "set", "Alimentação", "100")
+        for args in (("--month", "2026-10"), ("--account", "cartao")):
+            result = spending("summary", *args)
+            assert result.exit_code == 0, result.output
+            assert "Orçamento" not in result.stdout, args
+
+    def test_nothing_to_say(self, conn: Conn, months: FakePluggy) -> None:
+        spending("budget", "set", "Alimentação", "1000")
+        assert "Atenção" not in spending("summary").stdout

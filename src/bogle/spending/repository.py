@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 import psycopg
@@ -1138,3 +1139,60 @@ def card_cycle_dates(conn: Connection, account_ids: Sequence[int]) -> dict[int, 
         (list(account_ids),),
     ).fetchall()
     return {row["id"]: (row["balance_close_date"], row["balance_due_date"]) for row in rows}
+
+
+# ------------------------------------------------------------- orcamento (#119)
+
+
+def budget_limits(conn: Connection) -> list[tuple[CategoryGroup, Decimal]]:
+    """Every group with a limit and its monthly limit, in the order of :func:`category_groups`."""
+    rows = conn.execute(
+        """
+        SELECT g.*, b.monthly_limit
+        FROM spending.budgets b
+        JOIN spending.category_groups g ON g.id = b.group_id
+        ORDER BY g.is_fallback, lower(g.name), g.id
+        """
+    ).fetchall()
+    return [(_group(row), row["monthly_limit"]) for row in rows]
+
+
+def set_budget(conn: Connection, group_id: int, limit: Decimal) -> None:
+    conn.execute(
+        """
+        INSERT INTO spending.budgets (group_id, monthly_limit) VALUES (%s, %s)
+        ON CONFLICT (group_id) DO UPDATE SET monthly_limit = EXCLUDED.monthly_limit, updated_at = now()
+        """,
+        (group_id, limit),
+    )
+
+
+def delete_budget(conn: Connection, group_id: int) -> bool:
+    """Remove the group's limit; ``False`` when it had none."""
+    return conn.execute("DELETE FROM spending.budgets WHERE group_id = %s", (group_id,)).rowcount > 0
+
+
+def delete_budget_alerts(conn: Connection, group_id: int, month: date) -> None:
+    """Forget the bands reported for the group in ``month``."""
+    conn.execute("DELETE FROM spending.budget_alerts WHERE group_id = %s AND month = %s", (group_id, month))
+
+
+def budget_alerts_sent(conn: Connection, month: date) -> set[tuple[int, int]]:
+    """The ``(group id, band)`` pairs ``bogle check`` already reported in ``month``."""
+    rows = conn.execute("SELECT group_id, band FROM spending.budget_alerts WHERE month = %s", (month,)).fetchall()
+    return {(row["group_id"], row["band"]) for row in rows}
+
+
+def record_budget_alerts(conn: Connection, entries: Iterable[tuple[int, date, int]]) -> None:
+    """Record ``(group id, month, band)`` as reported; one already there stays as it was."""
+    rows = list(entries)
+    if not rows:
+        return
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO spending.budget_alerts (group_id, month, band) VALUES (%s, %s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            rows,
+        )

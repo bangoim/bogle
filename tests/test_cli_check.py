@@ -1,5 +1,6 @@
 """Tests for ``bogle check`` (issue #108): the lines and the exit code of each
-pendency, the notification (osascript mocked, never run) and the failures.
+pendency, the notification (osascript mocked, never run) and the failures; the
+connections of Meu Pluggy (#114) and the budget's bands (#119).
 
 The settings go through the test database; the prices are an injected overview,
 so nothing here touches the network.
@@ -22,6 +23,8 @@ from typer.testing import CliRunner, Result
 
 from bogle.alerts import CheckResult, listing, notification_text, stale_prices_alert
 from bogle.cli import app
+from bogle.cli.check import load_budget_alerts
+from bogle.db import get_connection
 from bogle.reports.overview import PortfolioOverview
 from bogle.settings import (
     BIRTH_YEAR,
@@ -31,8 +34,10 @@ from bogle.settings import (
     get_setting,
     set_value,
 )
+from bogle.spending.budget import BudgetAlert, pending_alerts, set_limit
 from bogle.spending.health import SpendingCheck, check_spending
-from tests.pluggy_fakes import ENV, FakePluggy, account, item, tx
+from bogle.spending.sync import run_sync
+from tests.pluggy_fakes import ENV, ITEM, NOW, FakePluggy, account, category_tree, item, tx
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BOGLE_BIN = PROJECT_ROOT / ".venv" / "bin" / "bogle"
@@ -384,3 +389,129 @@ class TestEndToEnd:
         assert result.returncode == 3
         assert "não foi possível conectar" in result.stderr
         assert "Traceback" not in result.stderr
+
+
+# ---- Orcamento (issue #119): cada faixa uma vez por grupo e por mes, depois das conexoes.
+
+BUDGET_TODAY = date(2026, 11, 20)
+NEAR = "Orçamento de Alimentação em 85,71%: 240,00 de 280,00"
+OVER = "Orçamento de Alimentação estourado: 240,00 de 200,00"
+
+
+@pytest.fixture
+def budget(clean: psycopg.Connection[DictRow], monkeypatch: pytest.MonkeyPatch) -> psycopg.Connection[DictRow]:
+    """240 of groceries in November, "today" on 2026-11-20, and the connections quiet."""
+    fake = FakePluggy()
+    fake.categories = category_tree()
+    fake.add_item(item(), account("acc", name="Cartão"))
+    fake.set_transactions("acc", tx("m1", "acc", date(2026, 11, 5), "240", category=("10000000", "Groceries")))
+    assert run_sync(clean, fake, (ITEM,), now=NOW, full=True).failures == []
+    clean.commit()
+
+    def load(now: datetime) -> list[BudgetAlert]:
+        conn = get_connection()
+        try:
+            return pending_alerts(conn, BUDGET_TODAY)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr("bogle.cli.check.load_budget_alerts", load)
+    monkeypatch.setattr("bogle.cli.check.load_spending_alerts", lambda now: SpendingCheck())
+    return clean
+
+
+class TestBudget:
+    def test_each_band_once_per_month(self, budget: psycopg.Connection[DictRow], prices: Any) -> None:
+        set_limit(budget, "Alimentação", Decimal("280"))
+        result = check()
+        assert result.exit_code == 1, result.output
+        assert result.stdout == f"{NEAR}\n"
+        result = check()
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "Nenhuma pendência.\n"
+        set_limit(budget, "Alimentação", Decimal("200"))
+        result = check()
+        assert result.exit_code == 1, result.output
+        assert result.stdout == f"{OVER}\n"
+        assert check().stdout == "Nenhuma pendência.\n"
+
+    def test_straight_to_100_says_only_100(self, budget: psycopg.Connection[DictRow], prices: Any) -> None:
+        set_limit(budget, "Alimentação", Decimal("200"))
+        assert check().stdout == f"{OVER}\n"
+        set_limit(budget, "Alimentação", Decimal("280"))
+        assert check().stdout == "Nenhuma pendência.\n"
+
+    def test_a_group_without_a_limit_says_nothing(self, budget: psycopg.Connection[DictRow], prices: Any) -> None:
+        result = check()
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "Nenhuma pendência.\n"
+
+    def test_the_pace_is_not_reported(self, budget: psycopg.Connection[DictRow], prices: Any) -> None:
+        set_limit(budget, "Alimentação", Decimal("350"))  # 240 em 20 dias: 360 no fim do mes
+        assert check().stdout == "Nenhuma pendência.\n"
+
+    def test_after_the_connections(self, budget: psycopg.Connection[DictRow], prices: Any, spending: Any) -> None:
+        overdue(budget)
+        spending(SpendingCheck(alerts=[CONSENT]))
+        set_limit(budget, "Alimentação", Decimal("280"))
+        result = check()
+        assert result.stdout.splitlines() == [f"1. {CYCLE}", f"2. {CONSENT}", f"3. {NEAR}"]
+
+    def test_notified_is_recorded(
+        self, budget: psycopg.Connection[DictRow], prices: Any, osascript: list[list[str]]
+    ) -> None:
+        set_limit(budget, "Alimentação", Decimal("280"))
+        assert check("--notify").exit_code == 1
+        [command] = osascript
+        assert command[-1] == NEAR
+        assert check("--notify").exit_code == 0
+        assert len(osascript) == 1
+
+    def test_a_failed_notification_records_nothing(
+        self, budget: psycopg.Connection[DictRow], prices: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def missing(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError("osascript")
+
+        set_limit(budget, "Alimentação", Decimal("280"))
+        monkeypatch.setattr("bogle.cli.check.subprocess.run", missing)
+        result = check("--notify")
+        assert result.exit_code == 3
+        assert result.stdout == f"{NEAR}\n"
+        # A notificacao nao saiu: a proxima execucao avisa de novo.
+        result = check()
+        assert result.exit_code == 1
+        assert result.stdout == f"{NEAR}\n"
+
+    def test_a_failing_budget_stage_keeps_the_other_lines(
+        self, clean: psycopg.Connection[DictRow], prices: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(now: datetime) -> list[BudgetAlert]:
+            raise RuntimeError("sem banco")
+
+        monkeypatch.setattr("bogle.cli.check.load_budget_alerts", fail)
+        overdue(clean)
+        result = check()
+        assert result.exit_code == 3
+        assert result.stdout == f"{CYCLE}\n"
+        assert "erro: orçamento não verificado (RuntimeError: sem banco)" in result.stderr
+
+    def test_the_month_is_sao_paulos(self, budget: psycopg.Connection[DictRow]) -> None:
+        set_limit(budget, "Alimentação", Decimal("280"))
+        # 02:00 UTC de 01/12 ainda e 30/11 em Sao Paulo: o alerta de novembro.
+        [alert] = load_budget_alerts(datetime(2026, 12, 1, 2, 0, tzinfo=UTC))
+        assert alert.month == date(2026, 11, 1)
+        assert load_budget_alerts(datetime(2026, 12, 1, 4, 0, tzinfo=UTC)) == []
+
+    def test_a_failure_to_record_is_a_failure(
+        self, budget: psycopg.Connection[DictRow], prices: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(alerts: Any) -> None:
+            raise RuntimeError("sem banco")
+
+        set_limit(budget, "Alimentação", Decimal("280"))
+        monkeypatch.setattr("bogle.cli.check.record_budget_alerts", fail)
+        result = check()
+        assert result.exit_code == 3
+        assert result.stdout == f"{NEAR}\n"
+        assert "erro: avisos de orçamento não registrados (RuntimeError: sem banco)" in result.stderr

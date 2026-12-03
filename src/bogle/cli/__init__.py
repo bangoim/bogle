@@ -156,6 +156,17 @@ rules_app.command("undo", help="Desfazer a última regra criada: as transações
     spending_cli.undo_rule
 )
 spending_app.add_typer(rules_app, name="rules")
+
+budget_app = typer.Typer(
+    help="Orçamento mensal por grupo: sem subcomando, o mês corrente de cada grupo com limite.",
+    invoke_without_command=True,
+)
+budget_app.callback()(spending_cli.budget)
+budget_app.command("set", help="Definir o limite mensal de um grupo (sem valor, sugere a mediana dos últimos meses).")(
+    spending_cli.set_budget_
+)
+budget_app.command("remove", help="Tirar um grupo do orçamento.")(spending_cli.remove_budget_)
+spending_app.add_typer(budget_app, name="budget")
 app.add_typer(spending_app, name="spending")
 
 

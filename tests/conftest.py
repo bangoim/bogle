@@ -102,7 +102,8 @@ def conn() -> Iterator[psycopg.Connection[DictRow]]:
     with c.cursor() as cur:
         cur.execute("TRUNCATE transactions, glide_path_points, assets, user_settings, price_history CASCADE")
         cur.execute(
-            "TRUNCATE spending.rule_application_changes, spending.rule_applications, spending.category_rules, "
+            "TRUNCATE spending.budget_alerts, spending.budgets, spending.rule_application_changes, "
+            "spending.rule_applications, spending.category_rules, "
             "spending.duplicate_suggestions, spending.transactions, spending.bills, spending.accounts, "
             "spending.items, spending.categories CASCADE"
         )
