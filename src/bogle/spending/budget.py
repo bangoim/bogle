@@ -9,8 +9,10 @@ The rules:
 
 - The month's spending of a group is what :mod:`bogle.spending.analysis` sums
   for it: the lines of ``spending.expenses`` (exclusions and refunds already
-  applied) from the 1st of the running month up to today, of the accounts that
-  cover it.
+  applied) from the 1st of the month up to today, of the accounts that cover
+  it. The month is the running one unless asked otherwise (the TUI browses the
+  past ones): a closed month counts whole, against the current limit, and is
+  not projected. A month that has not started is refused.
 - Two bands: near the limit from :data:`NEAR` of it used, over it above the
   limit (exactly the limit is still near).
 - The pace: only for variable groups (a fixed one falls on a set day), the
@@ -49,7 +51,7 @@ from psycopg.rows import DictRow
 import bogle.format as fmt
 from bogle.domain.errors import ValidationError
 from bogle.spending import repository
-from bogle.spending.analysis import Coverage, add_months, month_end, month_of
+from bogle.spending.analysis import Coverage, add_months, month_end, month_label, month_of
 from bogle.spending.categories import find_group
 from bogle.spending.models import CategoryGroup, ExpenseLine, GroupNature
 
@@ -80,9 +82,9 @@ class GroupBudget:
     group: CategoryGroup
     limit: Decimal
     spent: Decimal
-    """The running month's spending up to today, refunds netted."""
+    """The month's spending up to today (the whole of a closed month), refunds netted."""
     projection: Decimal | None
-    """The month's end at the pace so far; ``None`` for a fixed group."""
+    """The month's end at the pace so far; ``None`` for a fixed group and for a closed month."""
 
     @property
     def used(self) -> Decimal:
@@ -116,6 +118,11 @@ class BudgetStatus:
     """Every group with a limit, as :func:`repository.category_groups` orders them."""
 
     @property
+    def closed(self) -> bool:
+        """Whether the month is over: it counts whole and is not projected."""
+        return self.month < month_of(self.today)
+
+    @property
     def total_limit(self) -> Decimal:
         return sum((entry.limit for entry in self.groups), ZERO)
 
@@ -139,36 +146,59 @@ def project(spent: Decimal, today: date) -> Decimal:
     return (spent * month_end(month_of(today)).day / today.day).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def _checked_month(month: date | None, today: date) -> date:
+    """The month asked for (the running one by default); refused when it has not started."""
+    target = month_of(month or today)
+    if target > month_of(today):
+        raise ValidationError(f"Mês {month_label(target)} ainda não começou.")
+    return target
+
+
+def _until(month: date, today: date) -> date:
+    """The last day that counts: the month's end when it is closed, else ``today``."""
+    return month_end(month) if month < month_of(today) else today
+
+
 def evaluate(
-    limits: Sequence[tuple[CategoryGroup, Decimal]], lines: Iterable[ExpenseLine], coverage: Coverage, *, today: date
+    limits: Sequence[tuple[CategoryGroup, Decimal]],
+    lines: Iterable[ExpenseLine],
+    coverage: Coverage,
+    *,
+    today: date,
+    month: date | None = None,
 ) -> BudgetStatus:
-    """Each group of ``limits`` against its spending in the running month, up to ``today``."""
-    month = month_of(today)
+    """Each group of ``limits`` against its spending in ``month`` (the running one by default).
+
+    The running month counts up to ``today`` and is projected; a closed one counts whole and is not.
+    """
+    month = _checked_month(month, today)
+    closed = month < month_of(today)
+    until = _until(month, today)
     spent: dict[int, Decimal] = defaultdict(Decimal)
     for line in lines:
-        if month <= line.local_date <= today and coverage.counts(line.account_id, line.local_date):
+        if month <= line.local_date <= until and coverage.counts(line.account_id, line.local_date):
             spent[line.group.id] += line.value
     groups = tuple(
         GroupBudget(
             group=group,
             limit=limit,
             spent=spent[group.id],
-            projection=None if group.nature == GroupNature.FIXED else project(spent[group.id], today),
+            projection=None if closed or group.nature == GroupNature.FIXED else project(spent[group.id], today),
         )
         for group, limit in limits
     )
     return BudgetStatus(month=month, today=today, groups=groups)
 
 
-def budget_status(conn: Connection, today: date) -> BudgetStatus:
-    """The running month of every group with a limit (``today`` is Sao Paulo's)."""
+def budget_status(conn: Connection, today: date, *, month: date | None = None) -> BudgetStatus:
+    """``month`` (the running one by default) of every group with a limit (``today`` is Sao Paulo's)."""
+    target = _checked_month(month, today)
     limits = repository.budget_limits(conn)
-    month = month_of(today)
     if not limits:
-        return BudgetStatus(month=month, today=today, groups=())
+        return BudgetStatus(month=target, today=today, groups=())
     accounts = repository.accounts(conn)
-    lines = repository.expense_lines(conn, [account.id for account in accounts], month, today)
-    return evaluate(limits, lines, Coverage.of(accounts), today=today)
+    lines = repository.expense_lines(conn, [account.id for account in accounts], target, _until(target, today))
+    return evaluate(limits, lines, Coverage.of(accounts), today=today, month=target)
 
 
 # ----------------------------------------------------------------- avisos

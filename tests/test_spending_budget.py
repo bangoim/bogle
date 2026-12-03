@@ -214,6 +214,62 @@ class TestPace:
         assert not status.groups[0].off_pace
 
 
+class TestClosedMonth:
+    """A closed month counts whole, against the current limit, and is not projected."""
+
+    OCTOBER = date(2026, 10, 1)
+
+    def test_a_closed_month_counts_to_its_end_and_is_not_projected(self, synced: Conn) -> None:
+        set_limit(synced, "Alimentação", D("600"))
+        status = budget_status(synced, TODAY, month=self.OCTOBER)
+        food = entry_of(status, "Alimentação")
+        assert (food.spent, food.projection, food.band) == (D("700"), None, OVER_BAND)
+        assert status.closed
+        assert status.month == self.OCTOBER
+        assert not budget_status(synced, TODAY).closed
+
+    def test_a_closed_month_never_warns_about_the_pace(self, synced: Conn) -> None:
+        set_limit(synced, "Alimentação", D("750"))
+        status = budget_status(synced, TODAY, month=self.OCTOBER)
+        assert not status.groups[0].off_pace
+        assert budget_warnings(status, values=False) == ["Alimentação: passou de 80% do limite"]
+        assert budget_warnings(status, values=True) == ["Orçamento de Alimentação em 93.33%: 700.00 de 750.00"]
+
+    def test_a_closed_month_is_judged_against_the_current_limit(self, synced: Conn) -> None:
+        set_limit(synced, "Alimentação", D("1000"))
+        assert entry_of(budget_status(synced, TODAY, month=self.OCTOBER), "Alimentação").band is None
+        set_limit(synced, "Alimentação", D("650"))
+        assert entry_of(budget_status(synced, TODAY, month=self.OCTOBER), "Alimentação").band == OVER_BAND
+
+    def test_the_running_month_given_explicitly_is_the_default(self, synced: Conn) -> None:
+        set_limit(synced, "Alimentação", D("550"))
+        assert budget_status(synced, TODAY, month=date(2026, 11, 1)) == budget_status(synced, TODAY)
+        assert budget_status(synced, TODAY, month=date(2026, 11, 17)) == budget_status(synced, TODAY)
+
+    def test_a_month_that_has_not_started_is_refused(self, synced: Conn) -> None:
+        with pytest.raises(ValidationError, match="Mês 2026-12 ainda não começou"):
+            budget_status(synced, TODAY, month=date(2026, 12, 1))
+        set_limit(synced, "Alimentação", D("550"))
+        with pytest.raises(ValidationError, match="Mês 2026-12 ainda não começou"):
+            budget_status(synced, TODAY, month=date(2026, 12, 1))
+
+    def test_a_closed_month_without_limits_is_empty(self, synced: Conn) -> None:
+        status = budget_status(synced, TODAY, month=self.OCTOBER)
+        assert (status.month, status.groups, status.closed) == (self.OCTOBER, (), True)
+
+    def test_the_whole_closed_month_counts_past_todays_day(self) -> None:
+        lines = [line("10", date(2026, 10, 5)), line("20", date(2026, 10, 31)), line("40", date(2026, 11, 3))]
+        status = evaluate([(FOOD, D("100"))], lines, COVERAGE, today=date(2026, 11, 20), month=self.OCTOBER)
+        assert status.groups[0].spent == D("30")
+        assert status.groups[0].projection is None
+
+    def test_bogle_check_still_reads_the_running_month(self, synced: Conn) -> None:
+        set_limit(synced, "Alimentação", D("480"))
+        [alert] = pending_alerts(synced, TODAY)
+        assert alert.month == date(2026, 11, 1)
+        assert alert.entry.spent == D("400")
+
+
 class TestAlerts:
     """Criterion: each band alerts at most once per group and month in ``bogle check``."""
 
