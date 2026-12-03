@@ -1,8 +1,13 @@
 """The Textual application (issue #73).
 
-Owns the global wiring: theme, size breakpoints, the default screen and the
-privacy toggle — global because it applies to every screen that shows an amount.
-All content lives in :mod:`bogle.tui.screens`.
+Owns the global wiring: theme, size breakpoints, the modes and the privacy
+toggle — global because it applies to every screen that shows an amount. All
+content lives in :mod:`bogle.tui.screens`.
+
+There are three Textual modes (:mod:`bogle.tui.modes`): the start screen, which
+``bogle`` always opens on, and the two the user switches between with ``m``
+(Investimentos, Gastos). Each keeps its own screen stack, so switching and coming
+back finds the screen where it was left.
 
 Both preferences the interface can change from the inside (privacy mode, theme)
 are written back to ``user_settings`` as they change, so the next session opens
@@ -11,7 +16,7 @@ the way the last one was left.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, override, runtime_checkable
 
@@ -24,9 +29,13 @@ from bogle import format as fmt
 from bogle.error_messages import HANDLED, message_for
 from bogle.settings import DECIMAL_SEPARATOR, DEFAULT_THEME, HIDE_VALUES, THEME
 from bogle.tui import services
+from bogle.tui.modes import INVESTMENTS, SPENDING, START, SUB_TITLES, SpendingMode
 from bogle.tui.screens.config import ConfigScreen
 from bogle.tui.screens.help import HelpModal, help_notes_of, shortcuts_of
 from bogle.tui.screens.home import HomeScreen
+from bogle.tui.screens.spending_home import SpendingHomeScreen
+from bogle.tui.screens.start import StartScreen
+from bogle.tui.screens.write import WriteScreen
 
 
 @runtime_checkable
@@ -41,7 +50,12 @@ class BogleApp(App[None]):
 
     CSS_PATH = Path(__file__).with_name("app.tcss")
     TITLE = "bogle"
-    SUB_TITLE = "rebalanceamento passivo"
+    MODES: ClassVar[dict[str, str | Callable[[], Screen[Any]]]] = {
+        START: StartScreen,
+        INVESTMENTS: HomeScreen,
+        SPENDING: SpendingHomeScreen,
+    }
+    DEFAULT_MODE = START
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("h", "toggle_amounts", "Valores", tooltip="Ocultar ou mostrar os valores"),
         # `f1` e o atalho anunciado porque funciona em qualquer tela: enquanto um
@@ -49,10 +63,19 @@ class BogleApp(App[None]):
         # digitado no campo. O `?` fica como apelido, para quem tenta o obvio.
         Binding("f1", "help", "Ajuda", tooltip="Atalhos desta tela"),
         Binding("question_mark", "help", "Ajuda", tooltip="Atalhos desta tela", show=False),
+        # `m` fica fora do rodape do App porque o da tela de Comparar ja ocupa as
+        # 80 colunas: as telas base de cada modo anunciam a tecla no proprio
+        # rodape. `f2` e o apelido que funciona com um Input em foco, que consome
+        # as teclas imprimiveis.
+        Binding("m", "toggle_mode", "Trocar de modo", show=False),
+        Binding("f2", "toggle_mode", "Trocar de modo", show=False),
     ]
 
-    def __init__(self, *, theme: str = DEFAULT_THEME, notices: Sequence[str] = ()) -> None:
+    def __init__(self, *, theme: str = DEFAULT_THEME, notices: Sequence[str] = (), start_mode: str = START) -> None:
         super().__init__()
+        self._start_mode = start_mode
+        self.spending = SpendingMode()
+        """State of the Gastos mode, which outlives its screens (a switch keeps the month)."""
         # Classes CSS por tamanho de terminal: um terminal baixo esconde o logo
         # (para o menu nao sumir) e um estreito empilha o resumo em uma coluna.
         # Definidos aqui, e nao no corpo da classe, porque a anotacao da base e
@@ -68,11 +91,10 @@ class BogleApp(App[None]):
         """What the launcher wants said as soon as there is a screen to say it on
         (the migrations it applied on the way in)."""
 
-    @override
-    def get_default_screen(self) -> Screen[None]:
-        return HomeScreen()
-
     def on_mount(self) -> None:
+        # Primeiro de tudo: o ramo do tema abaixo sai cedo com `return`.
+        if self._start_mode != self.DEFAULT_MODE:
+            self._switch_to(self._start_mode)
         for notice in self._startup_notices:
             self.notify(notice, timeout=8, markup=False)
         if self._preferred_theme in self.available_themes:
@@ -89,6 +111,36 @@ class BogleApp(App[None]):
             markup=False,
         )
 
+    # --- modos ----------------------------------------------------------
+
+    def action_enter_mode(self, mode: str) -> None:
+        self._switch_to(mode)
+
+    @override
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # Na tela inicial nao ha modo para alternar: a tecla fica desligada, e a
+        # ajuda (que consulta isto) deixa de anuncia-la.
+        if action == "toggle_mode" and self.current_mode == START:
+            return False
+        return super().check_action(action, parameters)
+
+    def action_toggle_mode(self) -> None:
+        current = self.current_mode
+        if current == START:
+            return
+        screen = self.screen
+        if isinstance(screen, WriteScreen) and screen.writing:
+            # Como o esc do formulario: o worker da gravacao termina empilhando ou
+            # fechando telas, e com o outro modo na frente faria isso na pilha errada.
+            screen.notify(screen.WRITING_MESSAGE, severity="warning")
+            return
+        self._switch_to(SPENDING if current == INVESTMENTS else INVESTMENTS)
+
+    def _switch_to(self, mode: str) -> None:
+        self.switch_mode(mode)
+        self.sub_title = SUB_TITLES[mode]
+        self.redraw_amounts()
+
     # --- ajuda ----------------------------------------------------------
 
     def action_help(self) -> None:
@@ -97,8 +149,8 @@ class BogleApp(App[None]):
         if isinstance(screen, HelpModal):
             screen.dismiss()
             return
-        # A Home nao define subtitulo proprio: nela `sub_title` vem vazio ou cai no
-        # da App, que nomeia o programa, nao a tela.
+        # As telas base de cada modo nao definem subtitulo proprio: nelas `sub_title`
+        # vem vazio ou cai no da App, que nomeia o modo, nao a tela.
         own = bool(screen.sub_title) and screen.sub_title != self.sub_title
         subject = str(screen.sub_title) if own else ""
         self.push_screen(HelpModal(shortcuts_of(screen), subject=subject, notes=help_notes_of(screen)))

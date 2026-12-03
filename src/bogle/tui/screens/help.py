@@ -29,7 +29,13 @@ from textual.widgets import Label, Static
 
 _FOOTER = "Setas e Enter navegam. ctrl+p abre a paleta de comandos; ctrl+q sai."
 
-_KEY_LABELS = {"escape": "esc", "question_mark": "?", "ctrl+s": "^s"}
+_KEY_LABELS = {
+    "escape": "esc",
+    "question_mark": "?",
+    "ctrl+s": "^s",
+    "left_square_bracket": "[",
+    "right_square_bracket": "]",
+}
 """Long key names as the footer writes them."""
 
 
@@ -49,12 +55,17 @@ def shortcuts_of(screen: Screen[Any]) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     rows: dict[str, int] = {}
     seen: set[str] = set()
-    for owner in (*type(screen).__mro__, type(screen.app)):
+    app = type(screen.app)
+    for owner in (*type(screen).__mro__, app):
         if not owner.__module__.startswith("bogle."):
             continue
         for binding in owner.__dict__.get("BINDINGS", ()):
             key, description = _describe(binding)
             if key is None or key in seen or not description:
+                continue
+            # Tecla global que a App desliga onde nao faz nada (trocar de modo na
+            # tela inicial): anuncia-la seria prometer uma acao que nao acontece.
+            if owner is app and isinstance(binding, Binding) and screen.app.check_action(binding.action, ()) is False:
                 continue
             seen.add(key)
             if description in rows:

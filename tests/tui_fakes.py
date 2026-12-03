@@ -45,8 +45,12 @@ from bogle.reports.returns import PeriodReturn, ReturnsReport
 from bogle.reports.snapshot import PortfolioSnapshot
 from bogle.reports.valuation import PatrimonyPoint
 from bogle.settings import SETTINGS, SettingEntry
+from bogle.spending.analysis import CategorySpending, GroupSpending, MonthSummary
+from bogle.spending.budget import BudgetStatus, GroupBudget
+from bogle.spending.models import AutoSync, CategoryGroup
 from bogle.tui import services
 from bogle.tui.app import BogleApp
+from bogle.tui.modes import INVESTMENTS
 from tests.tesouro_fakes import OfflineTitles
 
 TODAY = date(2026, 8, 12)
@@ -55,6 +59,10 @@ QUOTED_AT = datetime(2026, 8, 11, 18, 28, tzinfo=UTC)
 TICKERS = ["AUVP11", "MXRF11", "PETR4"]
 INDICES = ("IBOV", "CDI")
 GRID = [date(2025, 8, 12), date(2025, 12, 31), date(2026, 4, 30), TODAY]
+SPENDING_TODAY = date(2026, 11, 20)
+SPENDING_SYNCED_AT = datetime(2026, 11, 20, 11, 0, tzinfo=UTC)  # 08:00 em Sao Paulo
+HOUSING = CategoryGroup(1, "Moradia", "fixo")
+FOOD = CategoryGroup(4, "Alimentação", "variavel")
 
 
 def stub_services(monkeypatch: Any) -> None:
@@ -123,6 +131,9 @@ def stub_services(monkeypatch: Any) -> None:
     # Rebalanceamento anual (issue #81).
     monkeypatch.setattr(services, "load_annual_rebalance", lambda **_: make_annual_rebalance())
     monkeypatch.setattr(services, "record_annual_rebalance", lambda **_: 2061)
+    # Modo Gastos (issue #120): sem banco e sem Pluggy.
+    monkeypatch.setattr(services, "load_spending_overview", lambda *_, **__: make_spending_overview())
+    monkeypatch.setattr(services, "auto_sync_spending", lambda: AutoSync(ran=False))
 
 
 async def settle(pilot: Any) -> None:
@@ -836,5 +847,71 @@ class ToastSpy:
         return None
 
 
-def make_app() -> BogleApp:
-    return BogleApp()
+def make_month_summary(**overrides: Any) -> MonthSummary:
+    """November up to the 20th: rent 1500 and food 400 (supermarket 300, restaurants 100)."""
+    fields: dict[str, Any] = {
+        "month": date(2026, 11, 1),
+        "until": SPENDING_TODAY,
+        "partial": True,
+        "compared": (date(2026, 8, 1), date(2026, 9, 1), date(2026, 10, 1)),
+        "accounts": (),
+        "groups": (
+            GroupSpending(
+                HOUSING, Decimal("1500"), None, (CategorySpending("17000000", "Aluguel", Decimal("1500"), None),)
+            ),
+            GroupSpending(
+                FOOD,
+                Decimal("400"),
+                Decimal("350"),
+                (
+                    CategorySpending("10000000", "Supermercado", Decimal("300"), Decimal("250")),
+                    CategorySpending("10001000", "Restaurantes", Decimal("100"), Decimal("100")),
+                ),
+            ),
+        ),
+        "total": Decimal("1900"),
+        "total_average": None,
+        "income": Decimal("5000"),
+        "fixed": Decimal("1500"),
+        "variable": Decimal("400"),
+        "pace": None,
+        "fallback": "Outros",
+        "fallback_value": Decimal("0"),
+        "last_year": None,
+        "merchants": (),
+        "shorter": (),
+    }
+    fields.update(overrides)
+    return MonthSummary(**fields)
+
+
+def make_budget_status(**overrides: Any) -> BudgetStatus:
+    """Food at 500: 400 spent, 600 projected."""
+    fields: dict[str, Any] = {
+        "month": date(2026, 11, 1),
+        "today": SPENDING_TODAY,
+        "groups": (GroupBudget(FOOD, Decimal("500"), Decimal("400"), Decimal("600")),),
+    }
+    fields.update(overrides)
+    return BudgetStatus(**fields)
+
+
+def make_spending_overview(**overrides: Any) -> services.SpendingOverview:
+    fields: dict[str, Any] = {
+        "today": SPENDING_TODAY,
+        "month": date(2026, 11, 1),
+        "first_month": date(2026, 6, 1),
+        "last_synced_at": SPENDING_SYNCED_AT,
+        "has_accounts": True,
+        "summary": make_month_summary(),
+        "budget": make_budget_status(),
+        "open_bills": (
+            services.OpenBill("Cartão", Decimal("305"), 4, date(2026, 12, 3), date(2026, 12, 10), estimated=True),
+        ),
+    }
+    fields.update(overrides)
+    return services.SpendingOverview(**fields)
+
+
+def make_app(start_mode: str = INVESTMENTS) -> BogleApp:
+    return BogleApp(start_mode=start_mode)

@@ -21,7 +21,7 @@ HomeScreen.-normal #home, HomeScreen.-narrow #home {
     padding: 0 2;
 }
 
-#logo {
+#logo, #start-logo {
     width: auto;
     color: $primary;
     text-style: bold;
@@ -105,6 +105,49 @@ HomeScreen.-narrow #metrics {
 
 HomeScreen.-wide #menu {
     layout: horizontal;
+}
+
+/* ------------------------------------------------------- Tela inicial */
+
+StartScreen #start {
+    padding: 1 2;
+    align-horizontal: center;
+}
+
+StartScreen.-short #start-logo {
+    display: none;
+}
+
+#start-menu {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+    border: round $primary;
+    border-title-color: $text;
+    border-title-style: bold;
+}
+
+/* -------------------------------------------------------------- Gastos */
+
+SpendingHomeScreen #spending {
+    padding: 0 1;
+}
+
+#spending-summary {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+    border: round $primary;
+    border-title-color: $text;
+    border-title-style: bold;
+}
+
+#spending-month, #spending-budget, #spending-warnings, #spending-bills, #spending-groups, #spending-note {
+    height: auto;
+}
+
+#spending-budget, #spending-warnings, #spending-bills, #spending-groups, #spending-note {
+    margin-top: 1;
 }
 
 /* ------------------------------------------------------------ Posicao */

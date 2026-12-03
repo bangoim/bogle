@@ -116,6 +116,9 @@ class HomeScreen(MenuScreen):
         Binding("r", "reload", "Atualizar"),
         Binding("s", "status", "Status"),
         Binding("c", "config", "Config"),
+        Binding("m", "app.toggle_mode", "Gastos"),
+        # O apelido da App com a mesma descricao: a ajuda junta as duas teclas numa linha.
+        Binding("f2", "app.toggle_mode", "Gastos", show=False),
         # Setas entre as colunas: a lista consome cima/baixo, esquerda/direita nao.
         Binding("left", "focus_column(-1)", "Coluna", show=False),
         Binding("right", "focus_column(1)", "Coluna", show=False),

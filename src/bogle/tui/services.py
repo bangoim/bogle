@@ -19,8 +19,10 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import gettempdir
+from zoneinfo import ZoneInfo
 
 import psycopg
+from psycopg.rows import DictRow
 
 from bogle import annual_rebalance as annual
 from bogle import charts
@@ -28,7 +30,7 @@ from bogle import glide_path as glide
 from bogle.backup import BackupResult, create_backup
 from bogle.closeout import ClearedTarget, clear_closed_target, is_closed
 from bogle.data import default_dispatcher
-from bogle.db import get_connection, migrate_if_pending
+from bogle.db import DEFAULT_TIMEZONE, get_connection, migrate_if_pending
 from bogle.domain.assets import Asset, AssetType, Indexer
 from bogle.domain.errors import AssetNotFoundError
 from bogle.domain.transactions import Transaction, TransactionType
@@ -80,6 +82,7 @@ from bogle.settings import (
     HIDE_VALUES,
     LAST_REBALANCE_DATE,
     REBALANCE_PERIOD_MONTHS,
+    SPENDING_LAST_SYNC_AT,
     THEME,
     SettingEntry,
     get_setting,
@@ -88,6 +91,12 @@ from bogle.settings import (
     set_value,
     unset_setting,
 )
+from bogle.spending import repository as spending_repository
+from bogle.spending.analysis import Coverage, MonthSummary, month_of, month_summary
+from bogle.spending.bills import bills_overview
+from bogle.spending.budget import BudgetStatus, budget_status
+from bogle.spending.models import AutoSync, StoredAccount
+from bogle.spending.sync import not_synced, sync_if_due
 from bogle.tesouro_title import check_tesouro_title as _check_tesouro_title
 from bogle.withdrawal import plan_withdrawal
 
@@ -854,3 +863,109 @@ def backup() -> BackupResult:
     the interface runs on the database a restore drops (see :mod:`bogle.backup`).
     """
     return create_backup()
+
+
+# ---------------------------------------------------------------------- gastos
+
+_SPENDING_TZ = ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def _spending_today(today: date | None) -> date:
+    """Today in Sao Paulo, the day the spending analyses count up to (as the CLI's)."""
+    return today if today is not None else datetime.now(_SPENDING_TZ).date()
+
+
+@dataclass(frozen=True, slots=True)
+class OpenBill:
+    """A card's open bill, as the summary of the month shows it."""
+
+    card: str
+    total: Decimal
+    purchases: int
+    closing: date
+    due: date
+    estimated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SpendingOverview:
+    """What the base screen of the Gastos mode shows."""
+
+    today: date
+    month: date
+    """The month shown, already held to the range the month selector walks."""
+    first_month: date | None
+    """The selector's lower bound (the first month some account covers); ``None`` without data."""
+    last_synced_at: datetime | None
+    has_accounts: bool
+    summary: MonthSummary | None
+    """``None`` without accounts or without transactions."""
+    budget: BudgetStatus | None
+    """``groups == ()`` when no group has a limit; ``None`` along with ``summary``."""
+    open_bills: tuple[OpenBill, ...] = ()
+    """Only in the running month."""
+
+
+def auto_sync_spending() -> AutoSync:
+    """The automatic sync of the spending commands, for the first entry in Gastos.
+
+    Never raises: an expected failure comes back as the notice from the domain,
+    and so does an unexpected one (a provider value the parser does not survive,
+    #150/#151) — it runs in a worker, where an exception would close the app,
+    and the screen goes on with what is stored, as the CLI does.
+    """
+    try:
+        return sync_if_due()
+    except Exception as exc:
+        notice = not_synced(message_for(exc) or type(exc).__name__, None)
+        return AutoSync(ran=False, notice=notice, problem=notice)
+
+
+def load_spending_overview(month: date | None = None, *, today: date | None = None) -> SpendingOverview:
+    """The month of the Gastos mode (the running one by default): summary, budget and open bills."""
+    day = _spending_today(today)
+    current = month_of(day)
+    conn = get_connection()
+    try:
+        last_synced = get_setting(conn, SPENDING_LAST_SYNC_AT)
+        accounts = spending_repository.accounts(conn)
+        first = Coverage.of(accounts).first
+        if first is None or first > current:
+            return SpendingOverview(
+                today=day,
+                month=current,
+                first_month=None,
+                last_synced_at=last_synced,
+                has_accounts=bool(accounts),
+                summary=None,
+                budget=None,
+            )
+        shown = min(max(month_of(month) if month is not None else current, first), current)
+        return SpendingOverview(
+            today=day,
+            month=shown,
+            first_month=first,
+            last_synced_at=last_synced,
+            has_accounts=True,
+            summary=month_summary(conn, today=day, month=shown),
+            budget=budget_status(conn, day, month=shown),
+            open_bills=_open_bills(conn, accounts, day) if shown == current else (),
+        )
+    finally:
+        conn.close()
+
+
+def _open_bills(
+    conn: psycopg.Connection[DictRow], accounts: Sequence[StoredAccount], today: date
+) -> tuple[OpenBill, ...]:
+    """The open bill of each card; a card with no known closing date is left out."""
+    # Sem cartao o dominio recusa a chamada: a guarda e por tipo, nao por excecao.
+    if not any(account.type == "CREDIT" for account in accounts):
+        return ()
+    found: list[OpenBill] = []
+    for card in bills_overview(conn, today=today).cards:
+        opened = card.open
+        if opened is None or opened.closing is None:
+            continue
+        found.append(OpenBill(card.card, opened.total, opened.purchases, opened.closing, opened.due, opened.estimated))
+    return tuple(found)
