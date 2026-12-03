@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Callable, Iterator
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -352,7 +352,8 @@ class TestSpending:
         self, clean: psycopg.Connection[DictRow], prices: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         fake = FakePluggy()
-        fake.add_item(item(), account("acc", name="Cartão"))
+        # Atualizada ha pouco pelo relogio de verdade: o check roda com o agora real.
+        fake.add_item(item(last_updated_at=datetime.now(UTC) - timedelta(hours=5)), account("acc", name="Cartão"))
         fake.set_transactions("acc", tx("t1", "acc", date(2026, 11, 20)))
 
         def load(now: datetime) -> SpendingCheck:
