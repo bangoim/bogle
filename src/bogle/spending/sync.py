@@ -84,6 +84,9 @@ from bogle.spending.models import (
 )
 from bogle.spending.rules import apply_to_new as apply_rules
 
+NO_ACCOUNTS = "Nenhuma conta de gastos ainda. Rode 'bogle spending sync'."
+"""What every spending screen says before the first sync, the CLI's and the TUI's."""
+
 SYNC_INTERVAL = timedelta(hours=24)
 """Pluggy refreshes a Meu Pluggy item once a day: syncing more often reads the same data."""
 
@@ -499,14 +502,15 @@ def sync_now(
         conn.close()
 
 
-def _stamp(moment: datetime) -> str:
+def stamp(moment: datetime) -> str:
+    """``26/11 08:00``: the moment on the clock of Sao Paulo."""
     return f"{moment.astimezone(_LOCAL_TZ):%d/%m %H:%M}"
 
 
 def not_synced(message: str, last: datetime | None) -> str:
     """``gastos não sincronizados (<why>); dados de 26/11 08:00``."""
     text = f"gastos não sincronizados ({message.rstrip('.')})"
-    return f"{text}; dados de {_stamp(last)}" if last is not None else text
+    return f"{text}; dados de {stamp(last)}" if last is not None else text
 
 
 def _failures(report: SyncReport) -> str:

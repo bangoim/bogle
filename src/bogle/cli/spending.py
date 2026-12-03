@@ -116,12 +116,11 @@ from bogle.spending.rules import (
     undo_last,
 )
 from bogle.spending.rules import rules as list_rules
-from bogle.spending.sync import sync_if_due, sync_now
+from bogle.spending.sync import NO_ACCOUNTS, sync_if_due, sync_now
 
 _CONSOLE = Console()
 _LOCAL_TZ = ZoneInfo(DEFAULT_TIMEZONE)
 
-NO_ACCOUNTS = "Nenhuma conta de gastos ainda. Rode 'bogle spending sync'."
 NOTHING_SYNCED = "Nenhuma conta sincronizada."
 NO_RULES = "Nenhuma regra de categoria."
 MAP_HINT = "mapeie com 'bogle spending groups map <categoria> <grupo>'"
