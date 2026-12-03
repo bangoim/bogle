@@ -15,6 +15,10 @@ sums live in :mod:`bogle.spending.analysis`, here they are only laid out.
 the installments still to post, bill by bill, against the average income, or
 one bill by group and category; ``installments`` lists the purchases in
 installments still running (issue #118, :mod:`bogle.spending.bills`).
+``budget`` lists the running month of each group with a monthly limit, and
+``budget set``/``remove`` edit the limits, ``set`` without a value offering the
+median of the last months; ``summary`` of the running month closes with the
+budget's warnings (issue #119, :mod:`bogle.spending.budget`).
 
 The call is in each command, not in the group's callback: the callback runs
 before the subcommand reads its own arguments, so ``status --help`` would go to
@@ -23,6 +27,7 @@ the network first.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -63,6 +68,16 @@ from bogle.spending.bills import (
     parse_bill_ref,
 )
 from bogle.spending.bills import installments as running_installments
+from bogle.spending.budget import (
+    BudgetStatus,
+    Suggestion,
+    budget_status,
+    budget_warnings,
+    checked_limit,
+    remove_limit,
+    set_limit,
+    suggest_limit,
+)
 from bogle.spending.categories import (
     category_groups,
     create_group,
@@ -572,15 +587,18 @@ def summary(
 ) -> None:
     chosen = parse_month(month) if month is not None else None
     auto_sync()
+    today = _today()
     conn = get_connection()
     try:
         if not repository.accounts(conn):
             typer.echo(NO_ACCOUNTS)
             return
-        result = month_summary(conn, today=_today(), month=chosen, account=account, compare=compare)
+        result = month_summary(conn, today=today, month=chosen, account=account, compare=compare)
+        # O orcamento e do mes corrente e de todas as contas: num recorte por conta ele nao bate com a tabela.
+        budget = budget_status(conn, today) if result.partial and account is None else None
     finally:
         conn.close()
-    _render_summary(result, _CONSOLE)
+    _render_summary(result, _CONSOLE, budget_warnings(budget, values=True) if budget is not None else ())
 
 
 def _accounts_suffix(accounts: tuple[str, ...]) -> str:
@@ -606,7 +624,8 @@ def _tenths(value: Decimal | None) -> str:
     return f"{value:.1f}".replace(".", fmt.separators().decimal)
 
 
-def _render_summary(result: MonthSummary, console: Console) -> None:
+def _render_summary(result: MonthSummary, console: Console, budget: Sequence[str] = ()) -> None:
+    """The month; ``budget``, the warnings of the budget (#119), close it."""
     label = month_label(result.month)
     until = f" até o dia {result.until.day}" if result.partial else ""
     table = Table(title=escape(f"Gastos de {label}{until}{_accounts_suffix(result.accounts)}"), title_style="bold")
@@ -693,6 +712,8 @@ def _render_summary(result: MonthSummary, console: Console) -> None:
                 cells += [_tenths(merchant.average), _change(Decimal(merchant.count), merchant.average)]
             table.add_row(*cells, fmt.money(merchant.value))
         console.print(table)
+    if budget:
+        console.print(fmt.attention([_printable(line) for line in budget]))
 
 
 def trend(
@@ -999,3 +1020,109 @@ def _render_installments(plans: tuple[InstallmentPlan, ...], console: Console) -
     ]
     table.add_row(*cells)
     console.print(table)
+
+
+# ------------------------------------------------------- orcamento (#119)
+
+NO_BUDGET = "Nenhum grupo com limite. Defina com 'bogle spending budget set <grupo> <valor>'."
+
+
+def budget(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is not None:
+        return
+    auto_sync()
+    conn = get_connection()
+    try:
+        status = budget_status(conn, _today())
+    finally:
+        conn.close()
+    if not status.groups:
+        typer.echo(NO_BUDGET)
+        return
+    _render_budget(status, _CONSOLE)
+
+
+def _render_budget(status: BudgetStatus, console: Console) -> None:
+    table = Table(title=f"Orçamento de {month_label(status.month)} até o dia {status.today.day}", title_style="bold")
+    table.add_column("Grupo", style="cyan")
+    for header in ("Limite", "Gasto", "% usado", "Saldo", "Projeção"):
+        table.add_column(header, justify="right", no_wrap=True)
+    for entry in status.groups:
+        name = _printable(entry.group.name)
+        if entry.group.nature == GroupNature.FIXED:
+            name += " (fixo)"
+        table.add_row(
+            escape(name),
+            fmt.money(entry.limit),
+            fmt.money(entry.spent),
+            fmt.pct(entry.used),
+            fmt.shortfall(entry.balance),
+            fmt.money(entry.projection) if entry.projection is not None else "",
+        )
+    table.add_section()
+    table.add_row(
+        "[bold]Total[/bold]",
+        fmt.money(status.total_limit),
+        f"[bold]{fmt.money(status.total_spent)}[/bold]",
+        fmt.pct(status.total_used),
+        fmt.shortfall(status.total_balance),
+        "",
+    )
+    console.print(table)
+    lines = budget_warnings(status, values=False)
+    if lines:
+        console.print(fmt.attention([_printable(line) for line in lines]))
+
+
+def set_budget_(
+    group: str = typer.Argument(..., help="Nome do grupo."),
+    value: str | None = typer.Argument(
+        None, help="Limite mensal (sem ele, sugere a mediana dos últimos meses).", show_default=False
+    ),
+) -> None:
+    limit = checked_limit(parse_decimal(value, "VALOR")) if value is not None else None
+    auto_sync()
+    conn = get_connection()
+    try:
+        if limit is None:
+            found, suggestion = suggest_limit(conn, group, _today())
+            limit = _ask_limit(found, suggestion)
+            if limit is None:
+                typer.echo("nada foi alterado.", err=True)
+                raise typer.Exit(code=1)
+        stored_group, stored = set_limit(conn, group, limit)
+    finally:
+        conn.close()
+    typer.echo(f"Limite de {stored_group.name}: {fmt.money(stored)} por mês.")
+
+
+def _ask_limit(group: CategoryGroup, suggestion: Suggestion) -> Decimal | None:
+    """The limit typed, or the suggestion on a bare Enter; ``None`` on EOF or ctrl+c."""
+    question = (
+        f"Limite de {group.name} (Enter aceita {_typable(suggestion.value)}, "
+        f"a mediana de {_month_count(suggestion.months)})"
+    )
+    try:
+        answer = typer.prompt(question, default="", show_default=False)
+    except typer.Abort:  # stdin fechado (EOF) ou ctrl+c: nada e gravado
+        typer.echo("")
+        return None
+    text = answer.strip()
+    if not text:
+        return suggestion.value
+    return checked_limit(parse_decimal(text, "VALOR"))
+
+
+def _typable(value: Decimal) -> str:
+    """The amount as the prompt reads it back: no thousands separator, the configured decimal one."""
+    return f"{value:.2f}".replace(".", fmt.separators().decimal)
+
+
+def remove_budget_(group: str = typer.Argument(..., help="Nome do grupo.")) -> None:
+    auto_sync()
+    conn = get_connection()
+    try:
+        removed = remove_limit(conn, group, today=_today())
+    finally:
+        conn.close()
+    typer.echo(f"Limite de {removed.name} removido.")
